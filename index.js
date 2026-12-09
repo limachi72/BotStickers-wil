@@ -35,11 +35,58 @@ for (const name of ['stickers', 'stickeraudio', 'reaccion', 'toimg', 'tomp4', 'c
 
 const AUTH_DIR = path.join(__dirname, 'baileys_auth_info');
 const QR_FILE = path.join(__dirname, 'qr.txt');
+const SUPABASE_URL = process.env.SUPABASE_URL;
+const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
 let sessionReset = false;
 let wasConnected = false;
 let latestQr = '';
+
+async function consumeSupabaseCode(rawCode) {
+  const code = String(rawCode || '').trim().toUpperCase();
+  if (!code) {
+    return { ok: false, reason: 'Escribe un código premium.' };
+  }
+  if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) {
+    return { ok: false, reason: 'Falta configurar SUPABASE_URL o SUPABASE_SECRET_KEY en Render.' };
+  }
+
+  const headers = {
+    apikey: SUPABASE_SECRET_KEY,
+    Authorization: `Bearer ${SUPABASE_SECRET_KEY}`,
+    'Content-Type': 'application/json',
+    Prefer: 'return=representation',
+  };
+
+  const lookupUrl = `${SUPABASE_URL}/rest/v1/premium_codes?code=eq.${encodeURIComponent(code)}&select=code,used`;
+  const lookupRes = await fetch(lookupUrl, { headers });
+  const rows = await lookupRes.json();
+
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return { ok: false, reason: 'Código premium no válido.' };
+  }
+  if (rows[0].used) {
+    return { ok: false, reason: 'Este código ya fue utilizado.' };
+  }
+
+  const patchUrl = `${SUPABASE_URL}/rest/v1/premium_codes?code=eq.${encodeURIComponent(code)}&used=eq.false`;
+  const patchRes = await fetch(patchUrl, {
+    method: 'PATCH',
+    headers,
+    body: JSON.stringify({
+      used: true,
+      used_at: new Date().toISOString(),
+    }),
+  });
+
+  const updated = await patchRes.json();
+  if (!Array.isArray(updated) || updated.length === 0) {
+    return { ok: false, reason: 'Este código ya fue utilizado.' };
+  }
+
+  return { ok: true, code };
+}
 
 function isLinked(creds) {
   return !!(creds.registered || creds.account);
@@ -534,6 +581,35 @@ async function connectToWhatsApp() {
 
 const qrServer = http.createServer(async (req, res) => {
   const urlPath = (req.url || '/').split('?')[0];
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    });
+    return res.end();
+  }
+
+  if (req.method === 'POST' && urlPath === '/api/verify-code') {
+    let body = '';
+    req.on('data', (chunk) => { body += chunk; });
+    req.on('end', async () => {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      try {
+        const { code } = JSON.parse(body || '{}');
+        const result = await consumeSupabaseCode(code);
+        return res.end(JSON.stringify(result));
+      } catch {
+        return res.end(JSON.stringify({ ok: false, reason: 'Petición o JSON inválido.' }));
+      }
+    });
+    return;
+  }
+
   if (urlPath === '/qr' || urlPath === '/qr.png') {
     if (!latestQr) {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
