@@ -112,20 +112,30 @@ async function consumeSupabaseCode(rawCode) {
   if (!code) {
     return { ok: false, reason: 'Escribe un código premium.' };
   }
-  if (!SUPABASE_URL || !SUPABASE_SECRET_KEY) {
+  const supaUrl = String(SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const supaKey = String(SUPABASE_SECRET_KEY || '').trim();
+
+  if (!supaUrl || !supaKey) {
     return { ok: false, reason: 'Falta configurar SUPABASE_URL o SUPABASE_SECRET_KEY en Render.' };
   }
 
   const headers = {
-    apikey: SUPABASE_SECRET_KEY,
-    Authorization: `Bearer ${SUPABASE_SECRET_KEY}`,
+    apikey: supaKey,
+    Authorization: `Bearer ${supaKey}`,
     'Content-Type': 'application/json',
     Prefer: 'return=representation',
   };
 
-  const lookupUrl = `${SUPABASE_URL}/rest/v1/premium_codes?code=eq.${encodeURIComponent(code)}&select=code,used`;
+  const lookupUrl = `${supaUrl}/rest/v1/premium_codes?code=eq.${encodeURIComponent(code)}&select=code,used`;
   const lookupRes = await fetch(lookupUrl, { headers });
-  const rows = await lookupRes.json();
+  const rows = await lookupRes.json().catch(() => null);
+
+  if (!lookupRes.ok) {
+    return {
+      ok: false,
+      reason: `Error consultando Supabase (${lookupRes.status}): ${rows?.message || 'revisa clave o tabla'}`,
+    };
+  }
 
   if (!Array.isArray(rows) || rows.length === 0) {
     return { ok: false, reason: 'Código premium no válido.' };
@@ -134,7 +144,7 @@ async function consumeSupabaseCode(rawCode) {
     return { ok: false, reason: 'Este código ya fue utilizado.' };
   }
 
-  const patchUrl = `${SUPABASE_URL}/rest/v1/premium_codes?code=eq.${encodeURIComponent(code)}&used=eq.false`;
+  const patchUrl = `${supaUrl}/rest/v1/premium_codes?code=eq.${encodeURIComponent(code)}&used=eq.false`;
   const patchRes = await fetch(patchUrl, {
     method: 'PATCH',
     headers,
@@ -144,9 +154,12 @@ async function consumeSupabaseCode(rawCode) {
     }),
   });
 
-  const updated = await patchRes.json();
-  if (!Array.isArray(updated) || updated.length === 0) {
-    return { ok: false, reason: 'Este código ya fue utilizado.' };
+  const updated = await patchRes.json().catch(() => null);
+  if (!patchRes.ok || !Array.isArray(updated) || updated.length === 0) {
+    return {
+      ok: false,
+      reason: `No se pudo marcar el código como usado (${patchRes.status}).`,
+    };
   }
 
   return { ok: true, code };
