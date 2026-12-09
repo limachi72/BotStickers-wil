@@ -72,7 +72,7 @@ function readJsonRequest(req, maxBytes) {
       const buf = Buffer.from(chunk, 'utf8');
       totalBytes += buf.length;
       if (maxBytes && totalBytes > maxBytes) {
-        fail(413, 'El archivo o la petición excede el tamaño permitido.', `Payload excedido: ${totalBytes} bytes`);
+        fail(413, 'El archivo o la petición supera el tamaño permitido.', `Límite de datos excedido: ${totalBytes} bytes`);
         req.destroy();
         return;
       }
@@ -96,13 +96,13 @@ function readJsonRequest(req, maxBytes) {
         reject({
           status: 400,
           reason: 'El formato de la petición no es JSON válido.',
-          logDetail: `Error JSON.parse (${err?.message || err}): ${rawBody.slice(0, 120)}`,
+          logDetail: `Error al leer JSON (${err?.message || err}): ${rawBody.slice(0, 120)}`,
         });
       }
     });
 
     req.on('error', (err) => {
-      fail(400, 'Se interrumpió la lectura de la petición.', `Error stream req: ${err?.message || err}`);
+      fail(400, 'Se interrumpió la lectura de la petición.', `Error en la lectura de datos: ${err?.message || err}`);
     });
   });
 }
@@ -116,7 +116,7 @@ async function consumeSupabaseCode(rawCode) {
   const supaKey = String(SUPABASE_SECRET_KEY || '').trim();
 
   if (!supaUrl || !supaKey) {
-    return { ok: false, reason: 'Falta configurar SUPABASE_URL o SUPABASE_SECRET_KEY en Render.' };
+    return { ok: false, reason: 'Falta configurar SUPABASE_URL o SUPABASE_SECRET_KEY en el servidor.' };
   }
 
   const headers = {
@@ -133,7 +133,7 @@ async function consumeSupabaseCode(rawCode) {
   if (!lookupRes.ok) {
     return {
       ok: false,
-      reason: `Error consultando Supabase (${lookupRes.status}): ${rows?.message || 'revisa clave o tabla'}`,
+      reason: `Error consultando Supabase (${lookupRes.status}): ${rows?.message || 'revisa la clave o la tabla'}`,
     };
   }
 
@@ -207,6 +207,30 @@ async function createStickerBufferFromFile(inputPath, isVideo) {
   const buffer = fs.readFileSync(outPath);
   try { fs.unlinkSync(outPath); } catch {}
   return buffer;
+}
+
+async function extractAudioFromVideo(inputPath) {
+  const audioOutPath = path.join(os.tmpdir(), `audio_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
+  try {
+    await runWithPriority(() =>
+      execFileAsync('ffmpeg', [
+        '-y',
+        '-i', inputPath,
+        '-vn',
+        '-acodec', 'libmp3lame',
+        '-q:a', '4',
+        audioOutPath,
+      ])
+    );
+    if (!fs.existsSync(audioOutPath)) return null;
+    const buf = fs.readFileSync(audioOutPath);
+    return buf.length > 0 ? buf : null;
+  } catch (err) {
+    logger.info(`El video no tiene pista de audio o no se pudo extraer: ${err?.message || err}`);
+    return null;
+  } finally {
+    try { fs.unlinkSync(audioOutPath); } catch {}
+  }
 }
 
 function isLinked(creds) {
@@ -746,7 +770,7 @@ const qrServer = http.createServer(async (req, res) => {
           'Content-Type': 'application/json; charset=utf-8',
           'Access-Control-Allow-Origin': '*',
         });
-        return res.end(JSON.stringify({ ok: false, reason: 'Número de WhatsApp destino no válido (incluye código de país).' }));
+        return res.end(JSON.stringify({ ok: false, reason: 'Número de WhatsApp destino no válido (incluye el código de país).' }));
       }
       if (!activeSession?.connected || !activeSession?.sock) {
         res.writeHead(503, {
@@ -770,16 +794,27 @@ const qrServer = http.createServer(async (req, res) => {
           'Content-Type': 'application/json; charset=utf-8',
           'Access-Control-Allow-Origin': '*',
         });
-        return res.end(JSON.stringify({ ok: false, reason: 'Archivo vacío o corrupto.' }));
+        return res.end(JSON.stringify({ ok: false, reason: 'El archivo está vacío o dañado.' }));
       }
 
-      const isVideo = String(mimeType || '').startsWith('video/') || /\.(mp4|mov|webm|mkv)$/i.test(fileName || '');
+      const isVideo = String(mimeType || '').startsWith('video/') || /\.(mp4|mov|webm|mkv|avi|gif)$/i.test(fileName || '');
       const ext = isVideo ? '.mp4' : '.png';
       tempInput = path.join(os.tmpdir(), `input_${Date.now()}_${Math.random().toString(36).slice(2)}${ext}`);
       fs.writeFileSync(tempInput, fileBuffer);
 
       const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
       await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
+
+      if (isVideo) {
+        const audioBuffer = await extractAudioFromVideo(tempInput);
+        if (audioBuffer) {
+          await activeSession.sock.sendMessage(targetJid, {
+            audio: audioBuffer,
+            mimetype: 'audio/mpeg',
+            ptt: false,
+          });
+        }
+      }
 
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -818,16 +853,16 @@ const qrServer = http.createServer(async (req, res) => {
       return res.end(png);
     } catch (e) {
       res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-      return res.end('Error generando QR');
+      return res.end('Error al generar el código QR');
     }
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Bot activo. Abre /qr para ver el QR en PNG.');
+  res.end('Bot activo. Abre /qr para ver el código QR en PNG.');
 });
 
 const port = Number(process.env.PORT) || 3000;
 qrServer.listen(port, () => {
-  logger.info(`Servidor QR escuchando en puerto ${port}`);
+  logger.info(`Servidor QR escuchando en el puerto ${port}`);
 });
 
 printBanner();
