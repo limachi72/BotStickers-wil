@@ -2,7 +2,10 @@
 
 const fs = require('fs');
 const path = require('path');
+const os = require('os');
 const http = require('http');
+const { execFile } = require('child_process');
+const { promisify } = require('util');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
 const QRCode = require('qrcode');
@@ -27,6 +30,8 @@ const { useKeyWriteBehind, discardPendingKeys, installExitFlush } = require('./u
 const { installFluentFfmpegQueue, runWithPriority } = require('./utils/ffmpegQueue');
 installFluentFfmpegQueue();
 
+const execFileAsync = promisify(execFile);
+
 const commands = new Map();
 for (const name of ['stickers', 'stickeraudio', 'reaccion', 'toimg', 'tomp4', 'cmp3', 'namesticker', 'recortar', 'owner', 'menu']) {
   const plugin = require(`./plugins/${name}`);
@@ -42,6 +47,12 @@ let pairingAsked = !!pairingNumber;
 let sessionReset = false;
 let wasConnected = false;
 let latestQr = '';
+
+function toWhatsappJid(rawPhone) {
+  const digits = String(rawPhone || '').replace(/\D/g, '');
+  if (digits.length < 8 || digits.length > 15) return null;
+  return `${digits}@s.whatsapp.net`;
+}
 
 async function consumeSupabaseCode(rawCode) {
   const code = String(rawCode || '').trim().toUpperCase();
@@ -86,6 +97,50 @@ async function consumeSupabaseCode(rawCode) {
   }
 
   return { ok: true, code };
+}
+
+async function createStickerBufferFromFile(inputPath, isVideo) {
+  const outPath = path.join(os.tmpdir(), `sticker_${Date.now()}_${Math.random().toString(36).slice(2)}.webp`);
+
+  const vfFilter = isVideo
+    ? 'fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
+    : 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
+
+  const args = isVideo
+    ? [
+        '-y',
+        '-i', inputPath,
+        '-t', '8',
+        '-vf', vfFilter,
+        '-vcodec', 'libwebp',
+        '-filter:v', 'fps=12',
+        '-lossless', '0',
+        '-compression_level', '4',
+        '-q:v', '55',
+        '-loop', '0',
+        '-preset', 'picture',
+        '-an',
+        '-vsync', '0',
+        outPath,
+      ]
+    : [
+        '-y',
+        '-i', inputPath,
+        '-vf', vfFilter,
+        '-vcodec', 'libwebp',
+        '-lossless', '0',
+        '-compression_level', '4',
+        '-q:v', '75',
+        '-loop', '0',
+        '-preset', 'picture',
+        '-an',
+        outPath,
+      ];
+
+  await runWithPriority(() => execFileAsync('ffmpeg', args));
+  const buffer = fs.readFileSync(outPath);
+  try { fs.unlinkSync(outPath); } catch {}
+  return buffer;
 }
 
 function isLinked(creds) {
@@ -605,6 +660,61 @@ const qrServer = http.createServer(async (req, res) => {
         return res.end(JSON.stringify(result));
       } catch {
         return res.end(JSON.stringify({ ok: false, reason: 'Petición o JSON inválido.' }));
+      }
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && urlPath === '/api/send-sticker') {
+    let body = '';
+    req.on('data', (chunk) => {
+      body += chunk;
+      if (body.length > 25 * 1024 * 1024) {
+        req.destroy();
+      }
+    });
+    req.on('end', async () => {
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+
+      let tempInput = null;
+      try {
+        const { phone, mediaBase64, mimeType, fileName } = JSON.parse(body || '{}');
+        const targetJid = toWhatsappJid(phone);
+        if (!targetJid) {
+          return res.end(JSON.stringify({ ok: false, reason: 'Número de WhatsApp destino no válido (incluye código de país).' }));
+        }
+        if (!activeSession?.connected || !activeSession?.sock) {
+          return res.end(JSON.stringify({ ok: false, reason: 'El bot de WhatsApp no está conectado en este momento.' }));
+        }
+        if (!mediaBase64 || typeof mediaBase64 !== 'string') {
+          return res.end(JSON.stringify({ ok: false, reason: 'Falta el archivo de video o imagen.' }));
+        }
+
+        const cleanBase64 = mediaBase64.includes(',') ? mediaBase64.split(',')[1] : mediaBase64;
+        const fileBuffer = Buffer.from(cleanBase64, 'base64');
+        if (!fileBuffer.length) {
+          return res.end(JSON.stringify({ ok: false, reason: 'Archivo vacío o corrupto.' }));
+        }
+
+        const isVideo = String(mimeType || '').startsWith('video/') || /\.(mp4|mov|webm|mkv)$/i.test(fileName || '');
+        const ext = isVideo ? '.mp4' : '.png';
+        tempInput = path.join(os.tmpdir(), `input_${Date.now()}_${Math.random().toString(36).slice(2)}${ext}`);
+        fs.writeFileSync(tempInput, fileBuffer);
+
+        const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
+        await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
+
+        return res.end(JSON.stringify({ ok: true, to: String(phone).replace(/\D/g, '') }));
+      } catch (err) {
+        logger.error(`Error en /api/send-sticker: ${err?.message || err}`);
+        return res.end(JSON.stringify({ ok: false, reason: 'No se pudo convertir o enviar el sticker.' }));
+      } finally {
+        if (tempInput) {
+          try { fs.unlinkSync(tempInput); } catch {}
+        }
       }
     });
     return;
