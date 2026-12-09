@@ -54,6 +54,59 @@ function toWhatsappJid(rawPhone) {
   return `${digits}@s.whatsapp.net`;
 }
 
+function readJsonRequest(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    req.setEncoding('utf8');
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (status, reason, logDetail) => {
+      if (settled) return;
+      settled = true;
+      reject({ status, reason, logDetail });
+    };
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      const buf = Buffer.from(chunk, 'utf8');
+      totalBytes += buf.length;
+      if (maxBytes && totalBytes > maxBytes) {
+        fail(413, 'El archivo o la petición excede el tamaño permitido.', `Payload excedido: ${totalBytes} bytes`);
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      const rawBody = Buffer.concat(chunks).toString('utf8').trim();
+      if (!rawBody) {
+        return reject({
+          status: 400,
+          reason: 'No se recibieron datos en la petición (cuerpo vacío).',
+          logDetail: 'Cuerpo de petición vacío',
+        });
+      }
+      try {
+        resolve(JSON.parse(rawBody));
+      } catch (err) {
+        reject({
+          status: 400,
+          reason: 'El formato de la petición no es JSON válido.',
+          logDetail: `Error JSON.parse (${err?.message || err}): ${rawBody.slice(0, 120)}`,
+        });
+      }
+    });
+
+    req.on('error', (err) => {
+      fail(400, 'Se interrumpió la lectura de la petición.', `Error stream req: ${err?.message || err}`);
+    });
+  });
+}
+
 async function consumeSupabaseCode(rawCode) {
   const code = String(rawCode || '').trim().toUpperCase();
   if (!code) {
@@ -647,77 +700,95 @@ const qrServer = http.createServer(async (req, res) => {
   }
 
   if (req.method === 'POST' && urlPath === '/api/verify-code') {
-    let body = '';
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', async () => {
+    try {
+      const payload = await readJsonRequest(req, 64 * 1024);
+      const result = await consumeSupabaseCode(payload?.code);
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Access-Control-Allow-Origin': '*',
       });
-      try {
-        const { code } = JSON.parse(body || '{}');
-        const result = await consumeSupabaseCode(code);
-        return res.end(JSON.stringify(result));
-      } catch {
-        return res.end(JSON.stringify({ ok: false, reason: 'Petición o JSON inválido.' }));
-      }
-    });
-    return;
+      return res.end(JSON.stringify(result));
+    } catch (err) {
+      if (err?.logDetail) logger.warn(`Fallo en /api/verify-code: ${err.logDetail}`);
+      else logger.error(`Error interno en /api/verify-code: ${err?.message || err}`);
+      res.writeHead(err?.status || 500, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.end(JSON.stringify({
+        ok: false,
+        reason: err?.reason || 'Error interno al validar el código.',
+      }));
+    }
   }
 
   if (req.method === 'POST' && urlPath === '/api/send-sticker') {
-    let body = '';
-    req.on('data', (chunk) => {
-      body += chunk;
-      if (body.length > 25 * 1024 * 1024) {
-        req.destroy();
+    let tempInput = null;
+    try {
+      const payload = await readJsonRequest(req, 25 * 1024 * 1024);
+      const { phone, mediaBase64, mimeType, fileName } = payload || {};
+      const targetJid = toWhatsappJid(phone);
+      if (!targetJid) {
+        res.writeHead(400, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'Número de WhatsApp destino no válido (incluye código de país).' }));
       }
-    });
-    req.on('end', async () => {
+      if (!activeSession?.connected || !activeSession?.sock) {
+        res.writeHead(503, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'El bot de WhatsApp no está conectado en este momento.' }));
+      }
+      if (!mediaBase64 || typeof mediaBase64 !== 'string') {
+        res.writeHead(400, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'Falta el archivo de video o imagen.' }));
+      }
+
+      const cleanBase64 = mediaBase64.includes(',') ? mediaBase64.split(',')[1] : mediaBase64;
+      const fileBuffer = Buffer.from(cleanBase64, 'base64');
+      if (!fileBuffer.length) {
+        res.writeHead(400, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'Archivo vacío o corrupto.' }));
+      }
+
+      const isVideo = String(mimeType || '').startsWith('video/') || /\.(mp4|mov|webm|mkv)$/i.test(fileName || '');
+      const ext = isVideo ? '.mp4' : '.png';
+      tempInput = path.join(os.tmpdir(), `input_${Date.now()}_${Math.random().toString(36).slice(2)}${ext}`);
+      fs.writeFileSync(tempInput, fileBuffer);
+
+      const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
+      await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
+
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Access-Control-Allow-Origin': '*',
       });
-
-      let tempInput = null;
-      try {
-        const { phone, mediaBase64, mimeType, fileName } = JSON.parse(body || '{}');
-        const targetJid = toWhatsappJid(phone);
-        if (!targetJid) {
-          return res.end(JSON.stringify({ ok: false, reason: 'Número de WhatsApp destino no válido (incluye código de país).' }));
-        }
-        if (!activeSession?.connected || !activeSession?.sock) {
-          return res.end(JSON.stringify({ ok: false, reason: 'El bot de WhatsApp no está conectado en este momento.' }));
-        }
-        if (!mediaBase64 || typeof mediaBase64 !== 'string') {
-          return res.end(JSON.stringify({ ok: false, reason: 'Falta el archivo de video o imagen.' }));
-        }
-
-        const cleanBase64 = mediaBase64.includes(',') ? mediaBase64.split(',')[1] : mediaBase64;
-        const fileBuffer = Buffer.from(cleanBase64, 'base64');
-        if (!fileBuffer.length) {
-          return res.end(JSON.stringify({ ok: false, reason: 'Archivo vacío o corrupto.' }));
-        }
-
-        const isVideo = String(mimeType || '').startsWith('video/') || /\.(mp4|mov|webm|mkv)$/i.test(fileName || '');
-        const ext = isVideo ? '.mp4' : '.png';
-        tempInput = path.join(os.tmpdir(), `input_${Date.now()}_${Math.random().toString(36).slice(2)}${ext}`);
-        fs.writeFileSync(tempInput, fileBuffer);
-
-        const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
-        await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
-
-        return res.end(JSON.stringify({ ok: true, to: String(phone).replace(/\D/g, '') }));
-      } catch (err) {
-        logger.error(`Error en /api/send-sticker: ${err?.message || err}`);
-        return res.end(JSON.stringify({ ok: false, reason: 'No se pudo convertir o enviar el sticker.' }));
-      } finally {
-        if (tempInput) {
-          try { fs.unlinkSync(tempInput); } catch {}
-        }
+      return res.end(JSON.stringify({ ok: true, to: String(phone).replace(/\D/g, '') }));
+    } catch (err) {
+      if (err?.logDetail) logger.warn(`Fallo en /api/send-sticker: ${err.logDetail}`);
+      else logger.error(`Error en /api/send-sticker: ${err?.message || err}`);
+      res.writeHead(err?.status || 500, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.end(JSON.stringify({
+        ok: false,
+        reason: err?.reason || 'No se pudo convertir o enviar el sticker.',
+      }));
+    } finally {
+      if (tempInput) {
+        try { fs.unlinkSync(tempInput); } catch {}
       }
-    });
-    return;
+    }
   }
 
   if (urlPath === '/qr' || urlPath === '/qr.png') {
