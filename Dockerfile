@@ -1,14 +1,17 @@
-FROM node:20-bullseye
+FROM node:22-bookworm
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg \
-    webp \
-    git \
-    ca-certificates \
-    && apt-get clean \
-    && rm -rf /var/lib/apt/lists/*
+RUN set -eux; \
+    for i in 1 2 3; do \
+      apt-get update && apt-get install -y --no-install-recommends \
+        ffmpeg \
+        webp \
+        git \
+        ca-certificates \
+      && break || sleep 5; \
+    done; \
+    apt-get clean && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 
@@ -17,4 +20,4 @@ RUN npm install --omit=dev || npm install
 
 COPY . .
 
-CMD ["npm", "start"]
+CMD ["node", "index.js"]
