@@ -28,6 +28,7 @@ const { createLoadProfile } = require('./utils/loadProfile');
 const { logUploadErrors, uploadAgent } = require('./utils/mediaUpload');
 const { useKeyWriteBehind, discardPendingKeys, installExitFlush } = require('./utils/keyWriteBehind');
 const { installFluentFfmpegQueue, runWithPriority } = require('./utils/ffmpegQueue');
+const { useSupabaseAuthState } = require('./utils/supabaseAuthState');
 installFluentFfmpegQueue();
 
 const execFileAsync = promisify(execFile);
@@ -47,6 +48,7 @@ let pairingAsked = !!pairingNumber;
 let sessionReset = false;
 let wasConnected = false;
 let latestQr = '';
+let activeSupaAuth = null;
 
 function toWhatsappJid(rawPhone) {
   const digits = String(rawPhone || '').replace(/\D/g, '');
@@ -552,13 +554,32 @@ async function connectToWhatsApp() {
     logUploadErrors(baileysLogger);
     watchConfirmations(baileysLogger);
     countConfirmations(baileysLogger);
-    let { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    if (!isLinked(state.creds) && !sessionReset) {
-      sessionReset = true;
-      discardPendingKeys();
-      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+
+    const hasSupabaseSessionConfig = !!(
+      String(process.env.SUPABASE_URL || '').trim() &&
+      String(process.env.SUPABASE_SECRET_KEY || '').trim()
+    );
+
+    let state;
+    let saveCreds;
+    let clearRemoteSession = null;
+
+    if (hasSupabaseSessionConfig) {
+      const supaAuth = await useSupabaseAuthState(baileys, { logger });
+      activeSupaAuth = supaAuth;
+      state = supaAuth.state;
+      saveCreds = supaAuth.saveCreds;
+      clearRemoteSession = supaAuth.clearSession;
+    } else {
       ({ state, saveCreds } = await useMultiFileAuthState(AUTH_DIR));
+      if (!isLinked(state.creds) && !sessionReset) {
+        sessionReset = true;
+        discardPendingKeys();
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        ({ state, saveCreds } = await useMultiFileAuthState(AUTH_DIR));
+      }
     }
+
     if (!isLinked(state.creds) && !pairingAsked) {
       pairingAsked = true;
       pairingNumber = await askPairingNumber();
@@ -656,6 +677,9 @@ async function connectToWhatsApp() {
             console.log('Si vuelve a pasar, vincula con QR escaneándolo desde otro celular o la computadora.');
           }
           discardPendingKeys();
+          if (clearRemoteSession) {
+            clearRemoteSession().catch((e) => logger.warn(`No se pudo limpiar la sesión en Supabase: ${e.message}`));
+          }
           try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch {}
           sessionReset = true;
           wasConnected = false;
@@ -868,5 +892,8 @@ qrServer.listen(port, () => {
 printBanner();
 installExitFlush(() => {
   if (reconnectTimer) clearTimeout(reconnectTimer);
+  if (activeSupaAuth?.flushSession) {
+    activeSupaAuth.flushSession().catch(() => {});
+  }
 });
 connectToWhatsApp();
