@@ -15,9 +15,19 @@ function buildHeaders(key) {
   };
 }
 
+function isMemoryOnlyKey(keyName) {
+  return String(keyName || '').startsWith('lid-mapping-');
+}
+
 async function fetchAllSessionRows(url, key, sessionId, logger) {
   const endpoint = `${url}/rest/v1/wa_sessions?session_id=eq.${encodeURIComponent(sessionId)}&select=key_name,data_json`;
-  const res = await fetch(endpoint, { headers: { apikey: key, Authorization: `Bearer ${key}` } });
+  const res = await fetch(endpoint, {
+    headers: {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      Range: '0-9999',
+    },
+  });
   if (!res.ok) {
     const txt = await res.text().catch(() => '');
     throw new Error(`Error leyendo wa_sessions (${res.status}): ${txt.slice(0, 160)}`);
@@ -185,24 +195,35 @@ async function useSupabaseAuthState(baileys, options = {}) {
       return result;
     },
     set: async (data) => {
+      let hasRemoteChanges = false;
       for (const category of Object.keys(data || {})) {
         const items = data[category] || {};
         for (const id of Object.keys(items)) {
           const k = makeKeyName(category, id);
           const val = items[id];
+          const memoryOnly = isMemoryOnlyKey(k);
+
           if (val) {
             const serialized = serialize(val);
             keyCache.set(k, serialized);
-            pendingDeletes.delete(k);
-            pendingUpserts.set(k, serialized);
+            if (!memoryOnly) {
+              pendingDeletes.delete(k);
+              pendingUpserts.set(k, serialized);
+              hasRemoteChanges = true;
+            }
           } else {
             keyCache.delete(k);
-            pendingUpserts.delete(k);
-            pendingDeletes.add(k);
+            if (!memoryOnly) {
+              pendingUpserts.delete(k);
+              pendingDeletes.add(k);
+              hasRemoteChanges = true;
+            }
           }
         }
       }
-      scheduleFlush(150);
+      if (hasRemoteChanges) {
+        scheduleFlush(150);
+      }
     },
   };
 
