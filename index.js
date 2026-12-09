@@ -2,8 +2,10 @@
 
 const fs = require('fs');
 const path = require('path');
+const http = require('http');
 const pino = require('pino');
 const qrcode = require('qrcode-terminal');
+const QRCode = require('qrcode');
 const logger = require('./utils/logger');
 require('./utils/quietSignal').installQuietSignal();
 const { getMessageContent, dualUploadParentId } = require('./utils/common');
@@ -37,6 +39,7 @@ let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
 let sessionReset = false;
 let wasConnected = false;
+let latestQr = '';
 
 function isLinked(creds) {
   return !!(creds.registered || creds.account);
@@ -284,8 +287,6 @@ function firstTime(message, handledIds) {
   return !seen;
 }
 
-// Los comandos de una tanda corren a la vez. Duplicados y límites se revisan en orden
-// antes del primer await, y ffmpeg tiene su propia cola.
 function handleCommandBatch(messages, session, since) {
   const jobs = [];
   for (const message of messages || []) {
@@ -437,10 +438,11 @@ async function connectToWhatsApp() {
       if (qr && pairingNumber) {
         if (!codeRequested && !isLinked(state.creds)) showPairingCode();
       } else if (qr) {
+        latestQr = qr;
         pairingShown = true;
         qrcode.generate(qr, { small: true });
         try { fs.writeFileSync(QR_FILE, qr); } catch {}
-        logger.info('QR nuevo listo para escanear (qr.txt).');
+        logger.info('QR nuevo listo para escanear (qr.txt y /qr).');
       }
 
       if (connection === 'close') {
@@ -484,6 +486,7 @@ async function connectToWhatsApp() {
 
       if (connection === 'open') {
         opened = true;
+        latestQr = '';
         session.connected = true;
         wakeSession(session);
         wasConnected = true;
@@ -504,33 +507,61 @@ async function connectToWhatsApp() {
           logger.info(`Recepción ${type}: ${m.key?.remoteJid}${stub} "${text}"`);
         }
       }
-      for (const message of messages) rememberSoundSticker(message);
-      if (type === 'notify') return handleCommandBatch(messages, session);
-      if (type === 'append') return handleCommandBatch(messages, session, session.startedAt - STARTUP_GRACE_S);
+      const since = type === 'append' ? (Math.floor(Date.now() / 1000) - STARTUP_GRACE_S) : undefined;
+      handleCommandBatch(messages, session, since);
     });
 
-    currentSock.ev.on('messaging-history.set', ({ messages, syncType }) => {
+    currentSock.ev.on('messages.update', (updates) => {
       if (currentSock !== activeSession.sock) return;
-      const { INITIAL_BOOTSTRAP, RECENT } = proto.HistorySync.HistorySyncType;
-      if (syncType !== INITIAL_BOOTSTRAP && syncType !== RECENT) return;
-      // Baileys puede entregar un mensaje nuevo solo en el historial si coincide con un upsert en el búfer.
-      const since = Math.max(session.startedAt, Math.floor(Date.now() / 1000) - STARTUP_GRACE_S);
-      return handleCommandBatch(messages, session, since);
+      for (const u of updates || []) {
+        if (u.update?.message) {
+          handleMessage({ key: u.key, message: u.update.message, messageTimestamp: u.update.messageTimestamp }, session)
+            .catch((e) => logger.error(`Error en mensaje editado: ${e.message}`));
+        }
+      }
     });
-  } catch (error) {
-    logger.error(`No se pudo iniciar la conexión: ${error?.stack || error}`);
-    scheduleReconnect();
+
+    currentSock.ev.on('groups.update', (updates) => {
+      if (currentSock !== activeSession.sock) return;
+      for (const u of updates || []) {
+        if (u.id) getCachedGroupMetadata(u.id, currentSock);
+      }
+    });
   } finally {
     connectionInProgress = false;
   }
 }
 
-process.on('unhandledRejection', (r) => logger.error(`Unhandled Rejection: ${r?.stack || r}`));
-process.on('uncaughtException', (e) => logger.error(`Uncaught Exception: ${e?.stack || e}`));
-
-installExitFlush();
-
-printBanner().finally(() => {
-  console.log('Si encuentras un error, avísalo en https://github.com/opgbl/botstickers/issues\n');
-  connectToWhatsApp();
+const qrServer = http.createServer(async (req, res) => {
+  const urlPath = (req.url || '/').split('?')[0];
+  if (urlPath === '/qr' || urlPath === '/qr.png') {
+    if (!latestQr) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end(wasConnected ? 'Bot ya conectado.' : 'Esperando nuevo QR...');
+    }
+    try {
+      const png = await QRCode.toBuffer(latestQr, { width: 320, margin: 2 });
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Cache-Control': 'no-store',
+      });
+      return res.end(png);
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Error generando QR');
+    }
+  }
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Bot activo. Abre /qr para ver el QR en PNG.');
 });
+
+const port = Number(process.env.PORT) || 3000;
+qrServer.listen(port, () => {
+  logger.info(`Servidor QR escuchando en puerto ${port}`);
+});
+
+printBanner();
+installExitFlush(() => {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+});
+connectToWhatsApp();
