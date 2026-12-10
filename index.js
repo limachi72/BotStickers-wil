@@ -173,61 +173,16 @@ async function consumeSupabaseCode(rawCode) {
   return { ok: true, code };
 }
 
-async function createStickerBufferFromFile(inputPath, isVideo) {
-  const outPath = path.join(os.tmpdir(), `sticker_${Date.now()}_${Math.random().toString(36).slice(2)}.webp`);
-
-  const vfFilter = isVideo
-    ? 'fps=12,scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000'
-    : 'scale=512:512:force_original_aspect_ratio=decrease,pad=512:512:(ow-iw)/2:(oh-ih)/2:color=0x00000000';
-
-  const args = isVideo
-    ? [
-        '-y',
-        '-i', inputPath,
-        '-t', '8',
-        '-vf', vfFilter,
-        '-vcodec', 'libwebp',
-        '-filter:v', 'fps=12',
-        '-lossless', '0',
-        '-compression_level', '4',
-        '-q:v', '55',
-        '-loop', '0',
-        '-preset', 'picture',
-        '-an',
-        '-vsync', '0',
-        outPath,
-      ]
-    : [
-        '-y',
-        '-i', inputPath,
-        '-vf', vfFilter,
-        '-vcodec', 'libwebp',
-        '-lossless', '0',
-        '-compression_level', '4',
-        '-q:v', '75',
-        '-loop', '0',
-        '-preset', 'picture',
-        '-an',
-        outPath,
-      ];
-
-  await runWithPriority(() => execFileAsync('ffmpeg', args));
-  const buffer = fs.readFileSync(outPath);
-  try { fs.unlinkSync(outPath); } catch {}
-  return buffer;
-}
-
-async function extractVoiceNoteFromVideo(inputPath) {
-  const oggOutPath = path.join(os.tmpdir(), `voice_${Date.now()}_${Math.random().toString(36).slice(2)}.ogg`);
+async function extractRealVideoVoiceNote(inputPath) {
+  const oggOutPath = path.join(os.tmpdir(), `voice_real_${Date.now()}_${Math.random().toString(36).slice(2)}.ogg`);
   try {
     await runWithPriority(() =>
       execFileAsync('ffmpeg', [
         '-y',
         '-i', inputPath,
-        '-t', '8',
         '-vn',
         '-c:a', 'libopus',
-        '-b:a', '48k',
+        '-b:a', '64k',
         '-vbr', 'on',
         oggOutPath,
       ])
@@ -236,7 +191,7 @@ async function extractVoiceNoteFromVideo(inputPath) {
     const buf = fs.readFileSync(oggOutPath);
     return buf.length > 0 ? buf : null;
   } catch (err) {
-    logger.info(`No se pudo extraer audio opus del video: ${err?.message || err}`);
+    logger.warn(`No se pudo extraer el audio real del video: ${err?.message || err}`);
     return null;
   } finally {
     try { fs.unlinkSync(oggOutPath); } catch {}
@@ -881,7 +836,8 @@ const qrServer = http.createServer(async (req, res) => {
     let tempInput = null;
     try {
       const payload = await readJsonRequest(req, 25 * 1024 * 1024);
-      const { phone, mediaBase64, mimeType, fileName } = payload || {};
+      const { phone, mediaBase64, mimeType, fileName, mode, sendMode, tipoEnvio } = payload || {};
+      const selectedMode = String(mode || sendMode || tipoEnvio || 'voice').trim().toLowerCase();
       const targetJid = toWhatsappJid(phone);
       if (!targetJid) {
         res.writeHead(400, {
@@ -921,8 +877,9 @@ const qrServer = http.createServer(async (req, res) => {
       fs.writeFileSync(tempInput, fileBuffer);
 
       let groupStickerMsg = null;
+      const skipGroupWait = ['voice', 'audio_video', 'ptt', 'audio'].includes(selectedMode);
 
-      if (isVideo && STICKER_GROUP_JID) {
+      if (isVideo && STICKER_GROUP_JID && !skipGroupWait) {
         const triggerSec = Math.floor(Date.now() / 1000);
         const sentVideo = await activeSession.sock.sendMessage(STICKER_GROUP_JID, {
           video: fileBuffer,
@@ -945,23 +902,29 @@ const qrServer = http.createServer(async (req, res) => {
         );
       }
 
-      let source = 'local_sticker';
+      let source = 'video_voice_note';
 
       if (groupStickerMsg) {
         await activeSession.sock.sendMessage(targetJid, { forward: groupStickerMsg });
         source = 'group_sticker';
       } else {
-        const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
-        const voiceBuffer = isVideo ? await extractVoiceNoteFromVideo(tempInput) : null;
-
-        await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
-        if (voiceBuffer) {
-          await activeSession.sock.sendMessage(targetJid, {
-            audio: voiceBuffer,
-            mimetype: 'audio/ogg; codecs=opus',
-            ptt: true,
+        const voiceBuffer = isVideo ? await extractRealVideoVoiceNote(tempInput) : null;
+        if (!voiceBuffer) {
+          res.writeHead(400, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
           });
+          return res.end(JSON.stringify({
+            ok: false,
+            reason: 'No se encontró audio en el video enviado.',
+          }));
         }
+
+        await activeSession.sock.sendMessage(targetJid, {
+          audio: voiceBuffer,
+          mimetype: 'audio/ogg; codecs=opus',
+          ptt: true,
+        });
       }
 
       res.writeHead(200, {
@@ -972,6 +935,7 @@ const qrServer = http.createServer(async (req, res) => {
         ok: true,
         to: String(phone).replace(/\D/g, ''),
         source,
+        mode: selectedMode,
       }));
     } catch (err) {
       if (err?.logDetail) logger.warn(`Fallo en /api/send-sticker: ${err.logDetail}`);
@@ -982,7 +946,7 @@ const qrServer = http.createServer(async (req, res) => {
       });
       return res.end(JSON.stringify({
         ok: false,
-        reason: err?.reason || 'No se pudo convertir o enviar el sticker.',
+        reason: err?.reason || 'No se pudo extraer o enviar el audio del video.',
       }));
     } finally {
       if (tempInput) {
