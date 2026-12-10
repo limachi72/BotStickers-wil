@@ -44,6 +44,7 @@ const QR_FILE = path.join(__dirname, 'qr.txt');
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
 const STICKER_GROUP_JID = String(process.env.STICKER_GROUP_JID || '120363432006592303@g.us').trim();
+const GROUP_STICKER_WAIT_MS = Number(process.env.GROUP_STICKER_WAIT_MS || 25000);
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
 let sessionReset = false;
@@ -52,6 +53,8 @@ let latestQr = '';
 let latestPairingCode = '';
 let latestPairingError = '';
 let activeSupaAuth = null;
+
+const pendingGroupStickerWaiters = [];
 
 function toWhatsappJid(rawPhone) {
   const digits = String(rawPhone || '').replace(/\D/g, '');
@@ -214,27 +217,74 @@ async function createStickerBufferFromFile(inputPath, isVideo) {
   return buffer;
 }
 
-async function extractAudioFromVideo(inputPath) {
-  const audioOutPath = path.join(os.tmpdir(), `audio_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
-  try {
-    await runWithPriority(() =>
-      execFileAsync('ffmpeg', [
-        '-y',
-        '-i', inputPath,
-        '-vn',
-        '-acodec', 'libmp3lame',
-        '-q:a', '4',
-        audioOutPath,
-      ])
-    );
-    if (!fs.existsSync(audioOutPath)) return null;
-    const buf = fs.readFileSync(audioOutPath);
-    return buf.length > 0 ? buf : null;
-  } catch (err) {
-    logger.info(`El video no tiene pista de audio o no se pudo extraer: ${err?.message || err}`);
-    return null;
-  } finally {
-    try { fs.unlinkSync(audioOutPath); } catch {}
+function unwrapMessageContent(msg) {
+  let current = msg;
+  for (let i = 0; i < 6 && current; i++) {
+    if (current.ephemeralMessage?.message) current = current.ephemeralMessage.message;
+    else if (current.viewOnceMessage?.message) current = current.viewOnceMessage.message;
+    else if (current.viewOnceMessageV2?.message) current = current.viewOnceMessageV2.message;
+    else if (current.viewOnceMessageV2Extension?.message) current = current.viewOnceMessageV2Extension.message;
+    else if (current.documentWithCaptionMessage?.message) current = current.documentWithCaptionMessage.message;
+    else break;
+  }
+  return current;
+}
+
+function extractStickerMessage(message) {
+  const content = unwrapMessageContent(message?.message);
+  if (content?.stickerMessage) return content.stickerMessage;
+  return null;
+}
+
+function messageTimestampSeconds(message) {
+  const ts = message?.messageTimestamp;
+  if (typeof ts === 'number') return ts;
+  if (typeof ts === 'string') return Number(ts) || 0;
+  if (ts && typeof ts.toNumber === 'function') return ts.toNumber();
+  return 0;
+}
+
+function waitForGroupSticker(groupJid, sinceSec, cmdMsgId, timeoutMs = GROUP_STICKER_WAIT_MS) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const waiter = {
+      groupJid,
+      sinceSec,
+      cmdMsgId,
+      resolve: (msg) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        const idx = pendingGroupStickerWaiters.indexOf(waiter);
+        if (idx !== -1) pendingGroupStickerWaiters.splice(idx, 1);
+        resolve(msg);
+      },
+    };
+    const timer = setTimeout(() => {
+      waiter.resolve(null);
+    }, timeoutMs);
+    pendingGroupStickerWaiters.push(waiter);
+  });
+}
+
+function checkIncomingGroupSticker(messages) {
+  if (!STICKER_GROUP_JID || pendingGroupStickerWaiters.length === 0) return;
+  for (const m of messages || []) {
+    if (!m?.message || m.key?.remoteJid !== STICKER_GROUP_JID) continue;
+    const stickerMsg = extractStickerMessage(m);
+    if (!stickerMsg) continue;
+
+    const msgTs = messageTimestampSeconds(m);
+    const contextStanzaId = stickerMsg?.contextInfo?.stanzaId || '';
+
+    for (const waiter of [...pendingGroupStickerWaiters]) {
+      const matchesQuotedCmd = waiter.cmdMsgId && contextStanzaId === waiter.cmdMsgId;
+      const isAfterTrigger = !msgTs || msgTs >= waiter.sinceSec - 2;
+      if (matchesQuotedCmd || isAfterTrigger) {
+        waiter.resolve(m);
+        break;
+      }
+    }
   }
 }
 
@@ -493,6 +543,7 @@ function firstTime(message, handledIds) {
 }
 
 function handleCommandBatch(messages, session, since) {
+  checkIncomingGroupSticker(messages);
   const jobs = [];
   for (const message of messages || []) {
     if (session !== activeSession) break;
@@ -843,7 +894,10 @@ const qrServer = http.createServer(async (req, res) => {
       tempInput = path.join(os.tmpdir(), `input_${Date.now()}_${Math.random().toString(36).slice(2)}${ext}`);
       fs.writeFileSync(tempInput, fileBuffer);
 
+      let sentGroupSticker = false;
+
       if (isVideo && STICKER_GROUP_JID) {
+        const triggerSec = Math.floor(Date.now() / 1000);
         const sentVideo = await activeSession.sock.sendMessage(STICKER_GROUP_JID, {
           video: fileBuffer,
           mimetype: mimeType || 'video/mp4',
@@ -856,27 +910,34 @@ const qrServer = http.createServer(async (req, res) => {
           { quoted: sentVideo }
         );
         rememberAutoSent(sentCmd?.key?.id);
+
+        const groupStickerMsg = await waitForGroupSticker(
+          STICKER_GROUP_JID,
+          triggerSec,
+          sentCmd?.key?.id,
+          GROUP_STICKER_WAIT_MS
+        );
+
+        if (groupStickerMsg) {
+          await activeSession.sock.sendMessage(targetJid, { forward: groupStickerMsg });
+          sentGroupSticker = true;
+        }
       }
 
-      const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
-      await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
-
-      if (isVideo) {
-        const audioBuffer = await extractAudioFromVideo(tempInput);
-        if (audioBuffer) {
-          await activeSession.sock.sendMessage(targetJid, {
-            audio: audioBuffer,
-            mimetype: 'audio/mpeg',
-            ptt: false,
-          });
-        }
+      if (!sentGroupSticker) {
+        const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
+        await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
       }
 
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
         'Access-Control-Allow-Origin': '*',
       });
-      return res.end(JSON.stringify({ ok: true, to: String(phone).replace(/\D/g, '') }));
+      return res.end(JSON.stringify({
+        ok: true,
+        to: String(phone).replace(/\D/g, ''),
+        source: sentGroupSticker ? 'group_sticker' : 'local_sticker',
+      }));
     } catch (err) {
       if (err?.logDetail) logger.warn(`Fallo en /api/send-sticker: ${err.logDetail}`);
       else logger.error(`Error en /api/send-sticker: ${err?.message || err}`);
