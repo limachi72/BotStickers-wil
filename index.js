@@ -43,6 +43,7 @@ const AUTH_DIR = path.join(__dirname, 'baileys_auth_info');
 const QR_FILE = path.join(__dirname, 'qr.txt');
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
+const STICKER_GROUP_JID = String(process.env.STICKER_GROUP_JID || '120363432006592303@g.us').trim();
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
 let sessionReset = false;
@@ -360,10 +361,18 @@ let reconnectTimer = null;
 let reconnectAttempts = 0;
 
 const sentIds = new Set();
+const autoSentIds = new Set();
+
 function rememberSent(id) {
   if (!id) return;
   sentIds.add(id);
   if (sentIds.size > 500) sentIds.delete(sentIds.values().next().value);
+}
+
+function rememberAutoSent(id) {
+  if (!id) return;
+  autoSentIds.add(id);
+  if (autoSentIds.size > 500) autoSentIds.delete(autoSentIds.values().next().value);
 }
 
 function trackSentMessages(s) {
@@ -406,7 +415,7 @@ function describeCommand(message, body, isGroup, sourceSock) {
 async function handleMessage(message, session) {
   if (!message?.message) return;
   const fromMe = !!message.key.fromMe;
-  if (fromMe && sentIds.has(message.key.id)) return;
+  if (fromMe && (sentIds.has(message.key.id) || autoSentIds.has(message.key.id))) return;
   const chatId = message.key.remoteJid;
   if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@newsletter')) return;
 
@@ -568,4 +577,347 @@ async function connectToWhatsApp() {
       const supaAuth = await useSupabaseAuthState(baileys, { logger });
       activeSupaAuth = supaAuth;
       state = supaAuth.state;
-      
+      saveCreds = supaAuth.saveCreds;
+      clearRemoteSession = supaAuth.clearSession;
+    } else {
+      ({ state, saveCreds } = await useMultiFileAuthState(AUTH_DIR));
+      if (!isLinked(state.creds) && !sessionReset) {
+        sessionReset = true;
+        discardPendingKeys();
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+        ({ state, saveCreds } = await useMultiFileAuthState(AUTH_DIR));
+      }
+    }
+
+    if (!isLinked(state.creds) && !pairingAsked) {
+      pairingAsked = true;
+      pairingNumber = await askPairingNumber();
+      await askOwnerNumber();
+    }
+    const version = await waVersion(baileys, fetchLatestBaileysVersion);
+    let opened = false;
+
+    const currentSock = makeWASocket({
+      ...(version ? { version } : {}),
+      browser: Browsers.ubuntu('Chrome'),
+      logger: baileysLogger,
+      fetchAgent: uploadAgent,
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(useKeyWriteBehind(state.keys), baileysLogger),
+      },
+      connectTimeoutMs: 60000,
+      markOnlineOnConnect: false,
+      syncFullHistory: false,
+      shouldIgnoreJid: jid => !!jid && (jid.endsWith('@broadcast') || jid.endsWith('@newsletter')),
+      getMessage: async () => undefined,
+      cachedGroupMetadata: jid => cachedGroupMetadata(jid, currentSock),
+    });
+    const session = activeSession;
+    installSendLimiter(currentSock, run => withConnectedSocket(session, run));
+    trackSentMessages(currentSock);
+    installGroupCache(currentSock);
+    installPendingProgress(currentSock);
+    installOfflineBatch(currentSock);
+    loadProfile.install(currentSock);
+    session.sock = currentSock;
+
+    if (DEBUG_RECEIVE) {
+      currentSock.ws.prependOnceListener('close', code => {
+        logger.info(`Cierre WebSocket de WhatsApp. Código: ${code ?? 'desconocido'}.`);
+      });
+    }
+
+    currentSock.ev.on('creds.update', saveCreds);
+
+    let pairingCode = '';
+    let codeRequested = false;
+    let pairingShown = false;
+    const showPairingCode = async () => {
+      codeRequested = true;
+      try {
+        const code = (await currentSock.requestPairingCode(pairingNumber)).match(/.{1,4}/g).join('-');
+        if (currentSock !== activeSession.sock) return;
+        pairingCode = code;
+        pairingShown = true;
+        console.log(`\nCódigo de vinculación: ${code}`);
+        console.log('Ponlo en WhatsApp: Dispositivos vinculados > Vincular un dispositivo > Vincular con el número de teléfono.');
+        console.log('Dura unos 2 minutos. Si vence, aquí sale otro.');
+        console.log('No cierres el bot hasta que diga "Bot Conectado".');
+        const startCmd = process.platform === 'win32' ? 'abre iniciar.bat' : 'escribe bash start.sh';
+        console.log(`¿Código no válido? Revisa el número +${pairingNumber}. Para cambiarlo, cierra con Ctrl+C y ${startCmd}.`);
+        logger.info(`CÓDIGO DE VINCULACIÓN: ${code}`);
+      } catch (e) {
+        logger.warn(`No se pudo pedir el código (${e.message}). Reintentando en 5 segundos.`);
+        setTimeout(() => {
+          if (currentSock === activeSession.sock && !isLinked(state.creds)) showPairingCode();
+        }, 5000);
+      }
+    };
+
+    currentSock.ev.on('connection.update', ({ connection, lastDisconnect, qr }) => {
+      if (currentSock !== activeSession.sock) return;
+      if (qr && pairingNumber) {
+        if (!codeRequested && !isLinked(state.creds)) showPairingCode();
+      } else if (qr) {
+        latestQr = qr;
+        pairingShown = true;
+        qrcode.generate(qr, { small: true });
+        try { fs.writeFileSync(QR_FILE, qr); } catch {}
+        logger.info('QR nuevo listo para escanear (qr.txt y /qr).');
+      }
+
+      if (connection === 'close') {
+        session.connected = false;
+        if (!opened) cachedVersion = null;
+        const error = lastDisconnect?.error;
+        const code = error?.output?.statusCode ?? error?.data?.reason ?? error?.statusCode;
+        const loggedOut = code === DisconnectReason.loggedOut;
+        logger.warn(`Conexión cerrada. Código: ${code}. Detalle: ${error?.message || 'sin detalle'}.`);
+        if (code === 403) logger.error('Código 403: WhatsApp suspendió este número.');
+        if (loggedOut) {
+          activeSession = newCommandSession();
+          wakeSession(session);
+          if (wasConnected) {
+            logger.error('WhatsApp cerró la sesión del bot. Hay que vincularlo otra vez.');
+          } else {
+            logger.error('La vinculación no se completó y WhatsApp cerró la sesión.');
+            console.log('Suele pasar si el bot se cerró mientras WhatsApp cargaba o si falló el internet. Vamos a intentarlo otra vez.');
+            console.log('Si vuelve a pasar, vincula con QR escaneándolo desde otro celular o la computadora.');
+          }
+          discardPendingKeys();
+          if (clearRemoteSession) {
+            clearRemoteSession().catch((e) => logger.warn(`No se pudo limpiar la sesión en Supabase: ${e.message}`));
+          }
+          try { fs.rmSync(AUTH_DIR, { recursive: true, force: true }); } catch {}
+          sessionReset = true;
+          wasConnected = false;
+          pairingAsked = !!process.env.PAIRING_NUMBER;
+          if (!pairingAsked) pairingNumber = '';
+          reconnectAttempts = 0;
+          scheduleReconnect();
+          return;
+        }
+
+        if (code === DisconnectReason.restartRequired) reconnectAttempts = 0;
+
+        if (pairingShown && !isLinked(state.creds)) {
+          reconnectAttempts = 0;
+          if (pairingCode) console.log(`\nEl código ${pairingCode} ya no sirve. En unos segundos sale otro.`);
+        }
+        scheduleReconnect();
+        currentSock.ev.flush();
+      }
+
+      if (connection === 'open') {
+        opened = true;
+        latestQr = '';
+        session.connected = true;
+        wakeSession(session);
+        wasConnected = true;
+        reconnectAttempts = 0;
+        if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+        try { fs.unlinkSync(QR_FILE); } catch {}
+        logger.info('Bot Conectado');
+        startTempCleaner();
+      }
+    });
+
+    currentSock.ev.on('messages.upsert', ({ messages = [], type }) => {
+      if (currentSock !== activeSession.sock) return;
+      if (DEBUG_RECEIVE) {
+        for (const m of messages) {
+          const text = (getMessageContent(m) || '').slice(0, 30);
+          const stub = m.messageStubType ? ` stub ${m.messageStubType} ${m.messageStubParameters?.[0] || ''}` : '';
+          logger.info(`Recepción ${type}: ${m.key?.remoteJid}${stub} "${text}"`);
+        }
+      }
+      const since = type === 'append' ? (Math.floor(Date.now() / 1000) - STARTUP_GRACE_S) : undefined;
+      handleCommandBatch(messages, session, since);
+    });
+
+    currentSock.ev.on('messages.update', (updates) => {
+      if (currentSock !== activeSession.sock) return;
+      for (const u of updates || []) {
+        if (u.update?.message) {
+          handleMessage({ key: u.key, message: u.update.message, messageTimestamp: u.update.messageTimestamp }, session)
+            .catch((e) => logger.error(`Error en mensaje editado: ${e.message}`));
+        }
+      }
+    });
+
+    currentSock.ev.on('groups.update', (updates) => {
+      if (currentSock !== activeSession.sock) return;
+      for (const u of updates || []) {
+        if (u.id) getCachedGroupMetadata(u.id, currentSock);
+      }
+    });
+  } finally {
+    connectionInProgress = false;
+  }
+}
+
+const qrServer = http.createServer(async (req, res) => {
+  const urlPath = (req.url || '/').split('?')[0];
+
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204, {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+    });
+    return res.end();
+  }
+
+  if (req.method === 'POST' && urlPath === '/api/verify-code') {
+    try {
+      const payload = await readJsonRequest(req, 64 * 1024);
+      const result = await consumeSupabaseCode(payload?.code);
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.end(JSON.stringify(result));
+    } catch (err) {
+      if (err?.logDetail) logger.warn(`Fallo en /api/verify-code: ${err.logDetail}`);
+      else logger.error(`Error interno en /api/verify-code: ${err?.message || err}`);
+      res.writeHead(err?.status || 500, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.end(JSON.stringify({
+        ok: false,
+        reason: err?.reason || 'Error interno al validar el código.',
+      }));
+    }
+  }
+
+  if (req.method === 'POST' && urlPath === '/api/send-sticker') {
+    let tempInput = null;
+    try {
+      const payload = await readJsonRequest(req, 25 * 1024 * 1024);
+      const { phone, mediaBase64, mimeType, fileName } = payload || {};
+      const targetJid = toWhatsappJid(phone);
+      if (!targetJid) {
+        res.writeHead(400, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'Número de WhatsApp destino no válido (incluye el código de país).' }));
+      }
+      if (!activeSession?.connected || !activeSession?.sock) {
+        res.writeHead(503, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'El bot de WhatsApp no está conectado en este momento.' }));
+      }
+      if (!mediaBase64 || typeof mediaBase64 !== 'string') {
+        res.writeHead(400, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'Falta el archivo de video o imagen.' }));
+      }
+
+      const cleanBase64 = mediaBase64.includes(',') ? mediaBase64.split(',')[1] : mediaBase64;
+      const fileBuffer = Buffer.from(cleanBase64, 'base64');
+      if (!fileBuffer.length) {
+        res.writeHead(400, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'El archivo está vacío o dañado.' }));
+      }
+
+      const isVideo = String(mimeType || '').startsWith('video/') || /\.(mp4|mov|webm|mkv|avi|gif)$/i.test(fileName || '');
+      const ext = isVideo ? '.mp4' : '.png';
+      tempInput = path.join(os.tmpdir(), `input_${Date.now()}_${Math.random().toString(36).slice(2)}${ext}`);
+      fs.writeFileSync(tempInput, fileBuffer);
+
+      if (isVideo && STICKER_GROUP_JID) {
+        const sentVideo = await activeSession.sock.sendMessage(STICKER_GROUP_JID, {
+          video: fileBuffer,
+          mimetype: mimeType || 'video/mp4',
+        });
+        rememberAutoSent(sentVideo?.key?.id);
+
+        const sentCmd = await activeSession.sock.sendMessage(
+          STICKER_GROUP_JID,
+          { text: '#s+a' },
+          { quoted: sentVideo }
+        );
+        rememberAutoSent(sentCmd?.key?.id);
+      }
+
+      const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
+      await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
+
+      if (isVideo) {
+        const audioBuffer = await extractAudioFromVideo(tempInput);
+        if (audioBuffer) {
+          await activeSession.sock.sendMessage(targetJid, {
+            audio: audioBuffer,
+            mimetype: 'audio/mpeg',
+            ptt: false,
+          });
+        }
+      }
+
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.end(JSON.stringify({ ok: true, to: String(phone).replace(/\D/g, '') }));
+    } catch (err) {
+      if (err?.logDetail) logger.warn(`Fallo en /api/send-sticker: ${err.logDetail}`);
+      else logger.error(`Error en /api/send-sticker: ${err?.message || err}`);
+      res.writeHead(err?.status || 500, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.end(JSON.stringify({
+        ok: false,
+        reason: err?.reason || 'No se pudo convertir o enviar el sticker.',
+      }));
+    } finally {
+      if (tempInput) {
+        try { fs.unlinkSync(tempInput); } catch {}
+      }
+    }
+  }
+
+  if (urlPath === '/qr' || urlPath === '/qr.png') {
+    if (!latestQr) {
+      res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end(wasConnected ? 'Bot ya conectado.' : 'Esperando nuevo QR...');
+    }
+    try {
+      const png = await QRCode.toBuffer(latestQr, { width: 320, margin: 2 });
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Cache-Control': 'no-store',
+      });
+      return res.end(png);
+    } catch (e) {
+      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Error al generar el código QR');
+    }
+  }
+  res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Bot activo. Abre /qr para ver el código QR en PNG.');
+});
+
+const port = Number(process.env.PORT) || 3000;
+qrServer.listen(port, () => {
+  logger.info(`Servidor QR escuchando en el puerto ${port}`);
+});
+
+printBanner();
+installExitFlush(() => {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  if (activeSupaAuth?.flushSession) {
+    activeSupaAuth.flushSession().catch(() => {});
+  }
+});
+connectToWhatsApp();
