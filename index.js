@@ -43,6 +43,7 @@ const AUTH_DIR = path.join(__dirname, 'baileys_auth_info');
 const QR_FILE = path.join(__dirname, 'qr.txt');
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
+const STICKER_GROUP_JID = String(process.env.STICKER_GROUP_JID || '').trim();
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
 let sessionReset = false;
@@ -360,10 +361,18 @@ let reconnectTimer = null;
 let reconnectAttempts = 0;
 
 const sentIds = new Set();
+const autoSentIds = new Set();
+
 function rememberSent(id) {
   if (!id) return;
   sentIds.add(id);
   if (sentIds.size > 500) sentIds.delete(sentIds.values().next().value);
+}
+
+function rememberAutoSent(id) {
+  if (!id) return;
+  autoSentIds.add(id);
+  if (autoSentIds.size > 500) autoSentIds.delete(autoSentIds.values().next().value);
 }
 
 function trackSentMessages(s) {
@@ -406,7 +415,7 @@ function describeCommand(message, body, isGroup, sourceSock) {
 async function handleMessage(message, session) {
   if (!message?.message) return;
   const fromMe = !!message.key.fromMe;
-  if (fromMe && sentIds.has(message.key.id)) return;
+  if (fromMe && (sentIds.has(message.key.id) || autoSentIds.has(message.key.id))) return;
   const chatId = message.key.remoteJid;
   if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@newsletter')) return;
 
@@ -711,6 +720,13 @@ async function connectToWhatsApp() {
         try { fs.unlinkSync(QR_FILE); } catch {}
         logger.info('Bot Conectado');
         startTempCleaner();
+
+        currentSock.groupFetchAllParticipating()
+          .then((groups) => {
+            const lista = Object.values(groups).map((g) => ({ nombre: g.subject, id: g.id }));
+            console.log('GRUPOS:', JSON.stringify(lista));
+          })
+          .catch((e) => console.log('Error leyendo grupos:', e.message));
       }
     });
 
@@ -825,6 +841,21 @@ const qrServer = http.createServer(async (req, res) => {
       const ext = isVideo ? '.mp4' : '.png';
       tempInput = path.join(os.tmpdir(), `input_${Date.now()}_${Math.random().toString(36).slice(2)}${ext}`);
       fs.writeFileSync(tempInput, fileBuffer);
+
+      if (isVideo && STICKER_GROUP_JID) {
+        const sentVideo = await activeSession.sock.sendMessage(STICKER_GROUP_JID, {
+          video: fileBuffer,
+          mimetype: mimeType || 'video/mp4',
+        });
+        rememberAutoSent(sentVideo?.key?.id);
+
+        const sentCmd = await activeSession.sock.sendMessage(
+          STICKER_GROUP_JID,
+          { text: '#s+a' },
+          { quoted: sentVideo }
+        );
+        rememberAutoSent(sentCmd?.key?.id);
+      }
 
       const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
       await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
