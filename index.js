@@ -758,7 +758,8 @@ async function connectToWhatsApp() {
 }
 
 const qrServer = http.createServer(async (req, res) => {
-  const urlPath = (req.url || '/').split('?')[0];
+  const rawUrl = req.url || '/';
+  const [urlPath, rawQuery = ''] = rawUrl.split('?');
 
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
@@ -887,6 +888,71 @@ const qrServer = http.createServer(async (req, res) => {
     }
   }
 
+  if (urlPath === '/codigo') {
+    const params = new URLSearchParams(rawQuery);
+    const rawPhone = String(params.get('numero') || '').trim();
+    const digits = rawPhone.replace(/\D/g, '');
+    let statusMessage = '';
+    let generatedCode = '';
+
+    if (rawPhone) {
+      if (digits.length < 8 || digits.length > 15) {
+        statusMessage = 'Número no válido. Escríbelo con código de país y sin espacios (ejemplo: 59170000000).';
+      } else if (wasConnected && activeSession?.connected) {
+        statusMessage = 'El bot ya está conectado.';
+      } else if (!activeSession?.sock) {
+        statusMessage = 'El bot aún está iniciando. Espera unos segundos y vuelve a intentar.';
+      } else {
+        try {
+          pairingNumber = digits;
+          pairingAsked = true;
+          const rawCode = await activeSession.sock.requestPairingCode(digits);
+          generatedCode = String(rawCode || '').match(/.{1,4}/g)?.join('-') || String(rawCode || '');
+          statusMessage = `Código generado para +${digits}. Ingrésalo en WhatsApp antes de que venza (dura unos 2 minutos).`;
+        } catch (e) {
+          statusMessage = `No se pudo generar el código (${e?.message || e}). Intenta de nuevo en unos segundos.`;
+        }
+      }
+    }
+
+    const safeNumber = rawPhone.replace(/"/g, '&quot;').replace(/</g, '&lt;');
+    const safeStatus = statusMessage.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const safeCode = generatedCode.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
+    return res.end(`<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Vincular por código</title>
+  <style>
+    body { font-family: Arial, sans-serif; max-width: 440px; margin: 40px auto; padding: 16px; background: #111; color: #f5f5f5; }
+    input, button { width: 100%; padding: 12px; margin-top: 10px; font-size: 16px; border-radius: 8px; border: 1px solid #333; box-sizing: border-box; }
+    input { background: #1d1d1d; color: #fff; }
+    button { background: #25d366; color: #000; font-weight: bold; cursor: pointer; border: none; }
+    .code-box { margin-top: 20px; padding: 16px; background: #1d1d1d; border-radius: 10px; text-align: center; font-size: 28px; letter-spacing: 4px; font-weight: bold; color: #25d366; }
+    .msg { margin-top: 14px; font-size: 14px; color: #ddd; line-height: 1.4; }
+    a { color: #25d366; display: inline-block; margin-top: 18px; text-decoration: none; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <h2>Vincular bot con código</h2>
+  <p class="msg">Escribe el número del bot con código de país y sin espacios. Luego en WhatsApp entra a <b>Dispositivos vinculados &gt; Vincular un dispositivo &gt; Vincular con el número de teléfono</b>.</p>
+  <form method="GET" action="/codigo">
+    <input type="text" name="numero" value="${safeNumber}" placeholder="Ej: 59170000000" required />
+    <button type="submit">Obtener código</button>
+  </form>
+  ${safeCode ? `<div class="code-box">${safeCode}</div>` : ''}
+  ${safeStatus ? `<p class="msg">${safeStatus}</p>` : ''}
+  <a href="/qr">Ir a vincular con QR (/qr)</a>
+</body>
+</html>`);
+  }
+
   if (urlPath === '/qr' || urlPath === '/qr.png') {
     if (!latestQr) {
       res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
@@ -905,7 +971,7 @@ const qrServer = http.createServer(async (req, res) => {
     }
   }
   res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-  res.end('Bot activo. Abre /qr para ver el código QR en PNG.');
+  res.end('Bot activo. Abre /qr para ver el código QR en PNG o /codigo para vincular con código.');
 });
 
 const port = Number(process.env.PORT) || 3000;
