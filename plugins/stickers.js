@@ -450,7 +450,7 @@ function getErrorMessage(error) {
 }
 
 async function makeAndSendSticker({
-  sock, message, reply, input, isVideo, overlayText, withSound, creatorName, seconds, preFilter, maxSeconds,
+  sock, message, reply, input, isVideo, overlayText, withSound, creatorName, seconds, preFilter, maxSeconds, targetJid = null,
 }) {
   const jid = message.key.remoteJid;
   const length = isVideo ? Math.min((await videoLength(input)) || seconds || maxSeconds, maxSeconds) : 0;
@@ -468,12 +468,18 @@ async function makeAndSendSticker({
 
   if (sound) {
     await withUploadRetry(sock, () => sendSoundSticker(sock, jid, { sticker, ...sound }, { quoted: message }));
+    if (targetJid) {
+      await withUploadRetry(sock, () => sendSoundSticker(sock, targetJid, { sticker, ...sound }));
+    }
     return sendReaction(sock, message, '✅');
   }
   if (withSound) await reply('*ⓘ Video sin audio*\n\nEl video no contiene audio. Se convertirá en un sticker normal.');
 
   await Promise.all([
     withUploadRetry(sock, () => sock.sendMessage(jid, { sticker, secureMetaServiceLabel: true }, { quoted: message })),
+    targetJid
+      ? withUploadRetry(sock, () => sock.sendMessage(targetJid, { sticker, secureMetaServiceLabel: true }))
+      : Promise.resolve(),
     sendReaction(sock, message, '✅'),
   ]);
 }
@@ -541,7 +547,7 @@ const queueReply = (reply) => (ahead) => reply(
 
 const sizeText = (bytes) => `*⚠️ Límite de tamaño excedido*\n\n› Tamaño del archivo: ${(bytes / 1048576).toFixed(1)} MB\n› Límite permitido: ${MAX_FILE_SIZE / 1048576} MB\n\n_Reduce el tamaño del archivo e inténtalo de nuevo._`;
 
-const handler = async (message, sock, reply, _isGroup, _body, owner = false) => {
+const handler = async (message, sock, reply, _isGroup, _body, owner = false, targetJid = null) => {
   const jid = message.key.remoteJid;
   const body = getMessageContent(message);
   const withSound = body.split(/\s+/, 1)[0].toLowerCase() === '#s+a';
@@ -593,7 +599,7 @@ const handler = async (message, sock, reply, _isGroup, _body, owner = false) => 
 
     await withQueueNotice(queueReply(reply), () => makeAndSendSticker({
       sock, message, reply, input, isVideo: media.isVideo, overlayText: parseOverlayText(body),
-      withSound, creatorName, seconds: media.content.seconds, maxSeconds,
+      withSound, creatorName, seconds: media.content.seconds, maxSeconds, targetJid,
     }));
   } catch (error) {
     if (error instanceof FfmpegBusyError) return sendReaction(sock, message, '🕐');
