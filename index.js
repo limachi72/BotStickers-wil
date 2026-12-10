@@ -45,6 +45,7 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
 const STICKER_GROUP_JID = String(process.env.STICKER_GROUP_JID || '120363432006592303@g.us').trim();
 const GROUP_STICKER_WAIT_MS = Number(process.env.GROUP_STICKER_WAIT_MS || 15000);
+const COMMAND_REACTION_DELAY_MS = 1000;
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
 let sessionReset = false;
@@ -55,6 +56,10 @@ let latestPairingError = '';
 let activeSupaAuth = null;
 
 const pendingGroupStickerWaiters = [];
+
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function toWhatsappJid(rawPhone) {
   const digits = String(rawPhone || '').replace(/\D/g, '');
@@ -495,6 +500,9 @@ async function handleMessage(message, session) {
   if (plugin.logsCommand) message.commandLog = commandLog;
   else logger.info(commandLog);
 
+  await waitMs(COMMAND_REACTION_DELAY_MS);
+  if (session !== activeSession) return;
+
   try {
     const run = () => withConnectedSocket(session, sock => plugin.handler(message, sock, reply, isGroup, body, owner));
     await (owner ? runWithPriority(run) : run());
@@ -887,6 +895,11 @@ const qrServer = http.createServer(async (req, res) => {
         });
         rememberAutoSent(sentVideo?.key?.id);
 
+        await waitMs(COMMAND_REACTION_DELAY_MS);
+        if (!activeSession?.connected || !activeSession?.sock) {
+          throw { status: 503, reason: 'El bot de WhatsApp se desconectó antes de enviar el comando.' };
+        }
+
         const sentCmd = await activeSession.sock.sendMessage(
           STICKER_GROUP_JID,
           { text: '#s+a' },
@@ -900,6 +913,11 @@ const qrServer = http.createServer(async (req, res) => {
           sentCmd?.key?.id,
           GROUP_STICKER_WAIT_MS
         );
+      } else {
+        await waitMs(COMMAND_REACTION_DELAY_MS);
+        if (!activeSession?.connected || !activeSession?.sock) {
+          throw { status: 503, reason: 'El bot de WhatsApp se desconectó durante la espera.' };
+        }
       }
 
       let source = 'video_voice_note';
