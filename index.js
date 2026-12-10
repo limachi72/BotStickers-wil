@@ -217,6 +217,31 @@ async function createStickerBufferFromFile(inputPath, isVideo) {
   return buffer;
 }
 
+async function extractAudioFromVideo(inputPath) {
+  const audioOutPath = path.join(os.tmpdir(), `audio_${Date.now()}_${Math.random().toString(36).slice(2)}.mp3`);
+  try {
+    await runWithPriority(() =>
+      execFileAsync('ffmpeg', [
+        '-y',
+        '-i', inputPath,
+        '-t', '8',
+        '-vn',
+        '-acodec', 'libmp3lame',
+        '-q:a', '4',
+        audioOutPath,
+      ])
+    );
+    if (!fs.existsSync(audioOutPath)) return null;
+    const buf = fs.readFileSync(audioOutPath);
+    return buf.length > 0 ? buf : null;
+  } catch (err) {
+    logger.info(`El video no tiene pista de audio o no se pudo extraer: ${err?.message || err}`);
+    return null;
+  } finally {
+    try { fs.unlinkSync(audioOutPath); } catch {}
+  }
+}
+
 function unwrapMessageContent(msg) {
   let current = msg;
   for (let i = 0; i < 6 && current; i++) {
@@ -927,6 +952,17 @@ const qrServer = http.createServer(async (req, res) => {
       if (!sentGroupSticker) {
         const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
         await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
+
+        if (isVideo) {
+          const audioBuffer = await extractAudioFromVideo(tempInput);
+          if (audioBuffer) {
+            await activeSession.sock.sendMessage(targetJid, {
+              audio: audioBuffer,
+              mimetype: 'audio/mpeg',
+              ptt: false,
+            });
+          }
+        }
       }
 
       res.writeHead(200, {
