@@ -44,7 +44,7 @@ const QR_FILE = path.join(__dirname, 'qr.txt');
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
 const STICKER_GROUP_JID = String(process.env.STICKER_GROUP_JID || '120363432006592303@g.us').trim();
-const GROUP_STICKER_WAIT_MS = Number(process.env.GROUP_STICKER_WAIT_MS || 25000);
+const GROUP_STICKER_WAIT_MS = Number(process.env.GROUP_STICKER_WAIT_MS || 15000);
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
 let sessionReset = false;
@@ -215,6 +215,32 @@ async function createStickerBufferFromFile(inputPath, isVideo) {
   const buffer = fs.readFileSync(outPath);
   try { fs.unlinkSync(outPath); } catch {}
   return buffer;
+}
+
+async function extractVoiceNoteFromVideo(inputPath) {
+  const oggOutPath = path.join(os.tmpdir(), `voice_${Date.now()}_${Math.random().toString(36).slice(2)}.ogg`);
+  try {
+    await runWithPriority(() =>
+      execFileAsync('ffmpeg', [
+        '-y',
+        '-i', inputPath,
+        '-t', '8',
+        '-vn',
+        '-c:a', 'libopus',
+        '-b:a', '48k',
+        '-vbr', 'on',
+        oggOutPath,
+      ])
+    );
+    if (!fs.existsSync(oggOutPath)) return null;
+    const buf = fs.readFileSync(oggOutPath);
+    return buf.length > 0 ? buf : null;
+  } catch (err) {
+    logger.info(`No se pudo extraer audio opus del video: ${err?.message || err}`);
+    return null;
+  } finally {
+    try { fs.unlinkSync(oggOutPath); } catch {}
+  }
 }
 
 function unwrapMessageContent(msg) {
@@ -894,7 +920,7 @@ const qrServer = http.createServer(async (req, res) => {
       tempInput = path.join(os.tmpdir(), `input_${Date.now()}_${Math.random().toString(36).slice(2)}${ext}`);
       fs.writeFileSync(tempInput, fileBuffer);
 
-      let sentGroupSticker = false;
+      let groupStickerMsg = null;
 
       if (isVideo && STICKER_GROUP_JID) {
         const triggerSec = Math.floor(Date.now() / 1000);
@@ -911,22 +937,31 @@ const qrServer = http.createServer(async (req, res) => {
         );
         rememberAutoSent(sentCmd?.key?.id);
 
-        const groupStickerMsg = await waitForGroupSticker(
+        groupStickerMsg = await waitForGroupSticker(
           STICKER_GROUP_JID,
           triggerSec,
           sentCmd?.key?.id,
           GROUP_STICKER_WAIT_MS
         );
-
-        if (groupStickerMsg) {
-          await activeSession.sock.sendMessage(targetJid, { forward: groupStickerMsg });
-          sentGroupSticker = true;
-        }
       }
 
-      if (!sentGroupSticker) {
+      let source = 'local_sticker';
+
+      if (groupStickerMsg) {
+        await activeSession.sock.sendMessage(targetJid, { forward: groupStickerMsg });
+        source = 'group_sticker';
+      } else {
         const stickerBuffer = await createStickerBufferFromFile(tempInput, isVideo);
+        const voiceBuffer = isVideo ? await extractVoiceNoteFromVideo(tempInput) : null;
+
         await activeSession.sock.sendMessage(targetJid, { sticker: stickerBuffer });
+        if (voiceBuffer) {
+          await activeSession.sock.sendMessage(targetJid, {
+            audio: voiceBuffer,
+            mimetype: 'audio/ogg; codecs=opus',
+            ptt: true,
+          });
+        }
       }
 
       res.writeHead(200, {
@@ -936,7 +971,7 @@ const qrServer = http.createServer(async (req, res) => {
       return res.end(JSON.stringify({
         ok: true,
         to: String(phone).replace(/\D/g, ''),
-        source: sentGroupSticker ? 'group_sticker' : 'local_sticker',
+        source,
       }));
     } catch (err) {
       if (err?.logDetail) logger.warn(`Fallo en /api/send-sticker: ${err.logDetail}`);
