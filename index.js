@@ -274,6 +274,45 @@ function checkIncomingGroupSticker(messages) {
   }
 }
 
+async function runGroupStickerCommandDirect({ sock, groupJid, targetJid, sentVideo, sentCmd }) {
+  const stickerPlugin = commands.get('#s+a') || commands.get('#s');
+  if (!stickerPlugin?.handler) return false;
+
+  const syntheticMessage = {
+    key: {
+      remoteJid: groupJid,
+      fromMe: true,
+      id: sentCmd?.key?.id || `auto_sa_${Date.now()}`,
+      participant: sentCmd?.key?.participant || sock?.user?.id,
+    },
+    pushName: sock?.user?.name || 'Bot',
+    messageTimestamp: Math.floor(Date.now() / 1000),
+    message: {
+      extendedTextMessage: {
+        text: '#s+a',
+        contextInfo: {
+          stanzaId: sentVideo?.key?.id,
+          participant: sentVideo?.key?.participant || sock?.user?.id,
+          quotedMessage: unwrapMessageContent(sentVideo?.message),
+        },
+      },
+    },
+  };
+
+  const reply = async (txt) => {
+    try {
+      return await sock.sendMessage(groupJid, { text: `*[bot]* ${txt}` }, { quoted: syntheticMessage });
+    } catch (err) {
+      logger.error(`Error en reply directo de #s+a: ${err?.message || err}`);
+    }
+  };
+
+  await runWithPriority(() =>
+    stickerPlugin.handler(syntheticMessage, sock, reply, true, '#s+a', true, targetJid)
+  );
+  return true;
+}
+
 function isLinked(creds) {
   return !!(creds.registered || creds.account);
 }
@@ -885,6 +924,7 @@ const qrServer = http.createServer(async (req, res) => {
       fs.writeFileSync(tempInput, fileBuffer);
 
       let groupStickerMsg = null;
+      let directStickerHandled = false;
       const skipGroupWait = ['voice', 'audio_video', 'ptt', 'audio'].includes(selectedMode);
 
       if (isVideo && STICKER_GROUP_JID && !skipGroupWait) {
@@ -907,12 +947,27 @@ const qrServer = http.createServer(async (req, res) => {
         );
         rememberAutoSent(sentCmd?.key?.id);
 
-        groupStickerMsg = await waitForGroupSticker(
+        const waiterPromise = waitForGroupSticker(
           STICKER_GROUP_JID,
           triggerSec,
           sentCmd?.key?.id,
           GROUP_STICKER_WAIT_MS
         );
+
+        try {
+          await runGroupStickerCommandDirect({
+            sock: activeSession.sock,
+            groupJid: STICKER_GROUP_JID,
+            targetJid,
+            sentVideo,
+            sentCmd,
+          });
+          directStickerHandled = true;
+        } catch (directErr) {
+          logger.warn(`Ejecución directa de #s+a falló, esperando respuesta del grupo: ${directErr?.message || directErr}`);
+        }
+
+        groupStickerMsg = await waiterPromise;
       } else {
         await waitMs(COMMAND_REACTION_DELAY_MS);
         if (!activeSession?.connected || !activeSession?.sock) {
@@ -920,12 +975,12 @@ const qrServer = http.createServer(async (req, res) => {
         }
       }
 
-      let source = 'video_voice_note';
+      let source = directStickerHandled ? 'group_sticker' : 'video_voice_note';
 
-      if (groupStickerMsg) {
+      if (!directStickerHandled && groupStickerMsg) {
         await activeSession.sock.sendMessage(targetJid, { forward: groupStickerMsg });
         source = 'group_sticker';
-      } else {
+      } else if (!directStickerHandled) {
         const voiceBuffer = isVideo ? await extractRealVideoVoiceNote(tempInput) : null;
         if (!voiceBuffer) {
           res.writeHead(400, {
