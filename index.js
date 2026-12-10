@@ -49,6 +49,8 @@ let pairingAsked = !!pairingNumber;
 let sessionReset = false;
 let wasConnected = false;
 let latestQr = '';
+let latestPairingCode = '';
+let latestPairingError = '';
 let activeSupaAuth = null;
 
 function toWhatsappJid(rawPhone) {
@@ -639,6 +641,8 @@ async function connectToWhatsApp() {
         const code = (await currentSock.requestPairingCode(pairingNumber)).match(/.{1,4}/g).join('-');
         if (currentSock !== activeSession.sock) return;
         pairingCode = code;
+        latestPairingCode = code;
+        latestPairingError = '';
         pairingShown = true;
         console.log(`\nCódigo de vinculación: ${code}`);
         console.log('Ponlo en WhatsApp: Dispositivos vinculados > Vincular un dispositivo > Vincular con el número de teléfono.');
@@ -648,6 +652,7 @@ async function connectToWhatsApp() {
         console.log(`¿Código no válido? Revisa el número +${pairingNumber}. Para cambiarlo, cierra con Ctrl+C y ${startCmd}.`);
         logger.info(`CÓDIGO DE VINCULACIÓN: ${code}`);
       } catch (e) {
+        latestPairingError = `No se pudo generar el código (${e?.message || e}). Reintentando...`;
         logger.warn(`No se pudo pedir el código (${e.message}). Reintentando en 5 segundos.`);
         setTimeout(() => {
           if (currentSock === activeSession.sock && !isLinked(state.creds)) showPairingCode();
@@ -712,6 +717,8 @@ async function connectToWhatsApp() {
       if (connection === 'open') {
         opened = true;
         latestQr = '';
+        latestPairingCode = '';
+        latestPairingError = '';
         session.connected = true;
         wakeSession(session);
         wasConnected = true;
@@ -892,32 +899,42 @@ const qrServer = http.createServer(async (req, res) => {
     const params = new URLSearchParams(rawQuery);
     const rawPhone = String(params.get('numero') || '').trim();
     const digits = rawPhone.replace(/\D/g, '');
-    let statusMessage = '';
-    let generatedCode = '';
+    let statusMessage = latestPairingError || '';
 
     if (rawPhone) {
       if (digits.length < 8 || digits.length > 15) {
-        statusMessage = 'Número no válido. Escríbelo con código de país y sin espacios (ejemplo: 59170000000).';
+        statusMessage = 'Número no válido. Escríbelo con código de país, sin + y sin espacios (ejemplo: 59170000000).';
       } else if (wasConnected && activeSession?.connected) {
         statusMessage = 'El bot ya está conectado.';
-      } else if (!activeSession?.sock) {
-        statusMessage = 'El bot aún está iniciando. Espera unos segundos y vuelve a intentar.';
       } else {
-        try {
-          pairingNumber = digits;
-          pairingAsked = true;
-          const rawCode = await activeSession.sock.requestPairingCode(digits);
-          generatedCode = String(rawCode || '').match(/.{1,4}/g)?.join('-') || String(rawCode || '');
+        pairingNumber = digits;
+        pairingAsked = true;
+        latestPairingCode = '';
+        latestPairingError = '';
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        try { activeSession?.sock?.end?.(); } catch {}
+        activeSession = newCommandSession();
+        connectionInProgress = false;
+        connectToWhatsApp();
+
+        for (let i = 0; i < 15 && !latestPairingCode && !latestPairingError; i++) {
+          await new Promise((r) => setTimeout(r, 1000));
+        }
+
+        if (latestPairingCode) {
           statusMessage = `Código generado para +${digits}. Ingrésalo en WhatsApp antes de que venza (dura unos 2 minutos).`;
-        } catch (e) {
-          statusMessage = `No se pudo generar el código (${e?.message || e}). Intenta de nuevo en unos segundos.`;
+        } else {
+          statusMessage = latestPairingError || 'Aún generando el código... recarga esta página en 3 segundos sin cambiar el número.';
         }
       }
     }
 
-    const safeNumber = rawPhone.replace(/"/g, '&quot;').replace(/</g, '&lt;');
+    const safeNumber = (rawPhone || pairingNumber).replace(/"/g, '&quot;').replace(/</g, '&lt;');
     const safeStatus = statusMessage.replace(/</g, '&lt;').replace(/>/g, '&gt;');
-    const safeCode = generatedCode.replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const safeCode = latestPairingCode.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
@@ -941,7 +958,7 @@ const qrServer = http.createServer(async (req, res) => {
 </head>
 <body>
   <h2>Vincular bot con código</h2>
-  <p class="msg">Escribe el número del bot con código de país y sin espacios. Luego en WhatsApp entra a <b>Dispositivos vinculados &gt; Vincular un dispositivo &gt; Vincular con el número de teléfono</b>.</p>
+  <p class="msg">Escribe el número del bot con código de país, sin + y sin espacios (Ej. Bolivia: <b>5917XXXXXXX</b>). Luego en WhatsApp entra a <b>Dispositivos vinculados &gt; Vincular un dispositivo &gt; Vincular con el número de teléfono</b>.</p>
   <form method="GET" action="/codigo">
     <input type="text" name="numero" value="${safeNumber}" placeholder="Ej: 59170000000" required />
     <button type="submit">Obtener código</button>
