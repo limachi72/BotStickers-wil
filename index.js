@@ -183,29 +183,63 @@ async function consumeSupabaseCode(rawCode) {
   return { ok: true, code };
 }
 
+function resolveMediaExtension(mimeType, fileName, isVideo) {
+  const mime = String(mimeType || '').toLowerCase();
+  const name = String(fileName || '').toLowerCase();
+  if (mime.includes('webm') || name.endsWith('.webm')) return '.webm';
+  if (mime.includes('quicktime') || name.endsWith('.mov')) return '.mov';
+  if (mime.includes('matroska') || name.endsWith('.mkv')) return '.mkv';
+  if (mime.includes('3gpp') || name.endsWith('.3gp')) return '.3gp';
+  if (mime.includes('ogg') || name.endsWith('.ogg')) return '.ogg';
+  if (mime.includes('mp3') || mime.includes('mpeg') || name.endsWith('.mp3')) return '.mp3';
+  if (mime.includes('m4a') || name.endsWith('.m4a')) return '.m4a';
+  if (isVideo) return '.mp4';
+  if (mime.includes('jpeg') || mime.includes('jpg') || name.endsWith('.jpg') || name.endsWith('.jpeg')) return '.jpg';
+  if (mime.includes('webp') || name.endsWith('.webp')) return '.webp';
+  return '.png';
+}
+
 async function extractRealVideoVoiceNote(inputPath) {
   const oggOutPath = path.join(os.tmpdir(), `voice_real_${Date.now()}_${Math.random().toString(36).slice(2)}.ogg`);
-  try {
-    await runWithPriority(() =>
-      execFileAsync('ffmpeg', [
-        '-y',
-        '-i', inputPath,
-        '-vn',
-        '-c:a', 'libopus',
-        '-b:a', '64k',
-        '-vbr', 'on',
-        oggOutPath,
-      ])
-    );
-    if (!fs.existsSync(oggOutPath)) return null;
-    const buf = fs.readFileSync(oggOutPath);
-    return buf.length > 0 ? buf : null;
-  } catch (err) {
-    logger.warn(`No se pudo extraer el audio real del video: ${err?.message || err}`);
-    return null;
-  } finally {
-    try { fs.unlinkSync(oggOutPath); } catch {}
+  const attempts = [
+    [
+      '-y',
+      '-i', inputPath,
+      '-vn',
+      '-map', '0:a:0?',
+      '-c:a', 'libopus',
+      '-b:a', '64k',
+      '-ac', '1',
+      '-ar', '48000',
+      oggOutPath,
+    ],
+    [
+      '-y',
+      '-i', inputPath,
+      '-vn',
+      '-c:a', 'libopus',
+      '-b:a', '64k',
+      '-ac', '1',
+      '-ar', '48000',
+      oggOutPath,
+    ],
+  ];
+
+  for (const args of attempts) {
+    try {
+      await runWithPriority(() => execFileAsync('ffmpeg', args));
+      if (fs.existsSync(oggOutPath)) {
+        const buf = fs.readFileSync(oggOutPath);
+        if (buf.length > 0) return buf;
+      }
+    } catch (err) {
+      logger.warn(`No se pudo extraer el audio real del video: ${err?.message || err}`);
+    } finally {
+      try { fs.unlinkSync(oggOutPath); } catch {}
+    }
   }
+
+  return null;
 }
 
 function unwrapMessageContent(msg) {
@@ -949,7 +983,7 @@ const qrServer = http.createServer(async (req, res) => {
   if (req.method === 'POST' && urlPath === '/api/send-sticker') {
     let tempInput = null;
     try {
-      const payload = await readJsonRequest(req, 25 * 1024 * 1024);
+      const payload = await readJsonRequest(req, 50 * 1024 * 1024);
       const { phone, target, mediaBase64, mimeType, fileName, mode, sendMode, tipoEnvio, text, message, accessCode, code } = payload || {};
       const selectedMode = String(mode || sendMode || tipoEnvio || 'voice').trim().toLowerCase();
       const rawDest = String(target ?? phone ?? '').trim();
@@ -1032,7 +1066,7 @@ const qrServer = http.createServer(async (req, res) => {
       }
 
       const isVideo = String(mimeType || '').startsWith('video/') || /\.(mp4|mov|webm|mkv|avi|gif)$/i.test(fileName || '');
-      const ext = isVideo ? '.mp4' : '.png';
+      const ext = resolveMediaExtension(mimeType, fileName, isVideo);
       tempInput = path.join(os.tmpdir(), `input_${Date.now()}_${Math.random().toString(36).slice(2)}${ext}`);
       fs.writeFileSync(tempInput, fileBuffer);
 
