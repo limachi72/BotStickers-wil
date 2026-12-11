@@ -37,6 +37,13 @@ const USER_MENU = [
   '› *#s-name "paquete" "autor"*',
   '   Cambiar nombre y autor.',
   '',
+  '*GRUPOS Y ENVÍOS*',
+  '',
+  '› *#idgrupos*',
+  '   Lista los IDs (@g.us) de los grupos.',
+  '› *#enviargrupo <id o número> <texto>*',
+  '   Envía un mensaje a un grupo o chat.',
+  '',
   '*ⓘ ¿Cómo usarlo?*',
   'Envía el comando junto a una foto o video, o responde al archivo con el comando correspondiente.',
 ];
