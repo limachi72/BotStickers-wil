@@ -223,6 +223,28 @@ async function extractRealVideoVoiceNote(inputPath) {
       '-ar', '48000',
       oggOutPath,
     ],
+    [
+      '-y',
+      '-f', 'mp4',
+      '-i', inputPath,
+      '-vn',
+      '-c:a', 'libopus',
+      '-b:a', '64k',
+      '-ac', '1',
+      '-ar', '48000',
+      oggOutPath,
+    ],
+    [
+      '-y',
+      '-f', 'mov',
+      '-i', inputPath,
+      '-vn',
+      '-c:a', 'libopus',
+      '-b:a', '64k',
+      '-ac', '1',
+      '-ar', '48000',
+      oggOutPath,
+    ],
   ];
 
   for (const args of attempts) {
