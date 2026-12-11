@@ -47,6 +47,7 @@ const OWNER_MSG_CODE = String(process.env.OWNER_MSG_CODE || '7238').trim();
 const STICKER_GROUP_JID = String(process.env.STICKER_GROUP_JID || '120363432006592303@g.us').trim();
 const GROUP_STICKER_WAIT_MS = Number(process.env.GROUP_STICKER_WAIT_MS || 15000);
 const COMMAND_REACTION_DELAY_MS = 1000;
+const MAX_STICKER_CLIP_SECONDS = 10;
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
 let sessionReset = false;
@@ -197,6 +198,45 @@ function resolveMediaExtension(mimeType, fileName, isVideo) {
   if (mime.includes('jpeg') || mime.includes('jpg') || name.endsWith('.jpg') || name.endsWith('.jpeg')) return '.jpg';
   if (mime.includes('webp') || name.endsWith('.webp')) return '.webp';
   return '.png';
+}
+
+async function trimStickerVideoClip(inputPath, rawStart, rawEnd) {
+  const startSec = Math.max(0, Number.isFinite(Number(rawStart)) ? Number(rawStart) : 0);
+  const rawEndNum = Number(rawEnd);
+  const effectiveEnd = Number.isFinite(rawEndNum) && rawEndNum > startSec
+    ? rawEndNum
+    : startSec + MAX_STICKER_CLIP_SECONDS;
+  const durationSec = Math.max(0.5, Math.min(MAX_STICKER_CLIP_SECONDS, Number((effectiveEnd - startSec).toFixed(2))));
+
+  const trimmedPath = path.join(os.tmpdir(), `sticker_clip_${Date.now()}_${Math.random().toString(36).slice(2)}.mp4`);
+  const args = [
+    '-y',
+    '-ss', String(startSec),
+    '-t', String(durationSec),
+    '-i', inputPath,
+    '-c:v', 'libx264',
+    '-preset', 'ultrafast',
+    '-crf', '28',
+    '-c:a', 'aac',
+    '-b:a', '96k',
+    '-movflags', '+faststart',
+    trimmedPath,
+  ];
+
+  try {
+    await runWithPriority(() => execFileAsync('ffmpeg', args));
+    if (fs.existsSync(trimmedPath)) {
+      const buf = fs.readFileSync(trimmedPath);
+      if (buf.length > 0) {
+        return { buffer: buf, path: trimmedPath };
+      }
+    }
+  } catch (err) {
+    logger.warn(`No se pudo recortar el tramo de sticker (${startSec}s - ${startSec + durationSec}s): ${err?.message || err}`);
+    try { fs.unlinkSync(trimmedPath); } catch {}
+  }
+
+  return null;
 }
 
 async function extractRealVideoVoiceNote(inputPath) {
@@ -1004,9 +1044,25 @@ const qrServer = http.createServer(async (req, res) => {
 
   if (req.method === 'POST' && urlPath === '/api/send-sticker') {
     let tempInput = null;
+    let trimmedPath = null;
     try {
       const payload = await readJsonRequest(req, 50 * 1024 * 1024);
-      const { phone, target, mediaBase64, mimeType, fileName, mode, sendMode, tipoEnvio, text, message, accessCode, code } = payload || {};
+      const {
+        phone,
+        target,
+        mediaBase64,
+        mimeType,
+        fileName,
+        mode,
+        sendMode,
+        tipoEnvio,
+        trimStart,
+        trimEnd,
+        text,
+        message,
+        accessCode,
+        code,
+      } = payload || {};
       const selectedMode = String(mode || sendMode || tipoEnvio || 'voice').trim().toLowerCase();
       const rawDest = String(target ?? phone ?? '').trim();
       const targetJid = toWhatsappJid(rawDest);
@@ -1097,10 +1153,20 @@ const qrServer = http.createServer(async (req, res) => {
       const skipGroupWait = ['voice', 'audio_video', 'ptt', 'audio'].includes(selectedMode);
 
       if (isVideo && STICKER_GROUP_JID && !skipGroupWait) {
+        let stickerBuffer = fileBuffer;
+        let stickerMime = mimeType || 'video/mp4';
+
+        const trimmed = await trimStickerVideoClip(tempInput, trimStart, trimEnd);
+        if (trimmed?.buffer?.length) {
+          stickerBuffer = trimmed.buffer;
+          trimmedPath = trimmed.path;
+          stickerMime = 'video/mp4';
+        }
+
         const triggerSec = Math.floor(Date.now() / 1000);
         const sentVideo = await activeSession.sock.sendMessage(STICKER_GROUP_JID, {
-          video: fileBuffer,
-          mimetype: mimeType || 'video/mp4',
+          video: stickerBuffer,
+          mimetype: stickerMime,
         });
         rememberAutoSent(sentVideo?.key?.id);
 
@@ -1193,6 +1259,9 @@ const qrServer = http.createServer(async (req, res) => {
     } finally {
       if (tempInput) {
         try { fs.unlinkSync(tempInput); } catch {}
+      }
+      if (trimmedPath) {
+        try { fs.unlinkSync(trimmedPath); } catch {}
       }
     }
   }
