@@ -81,6 +81,50 @@ async function listGroups(sock, reply) {
   return reply(['', '╭─「 *LISTA DE GRUPOS* 」', '╰─ _Administrar acceso_', '', ...lines, '', footer].join('\n'));
 }
 
+async function groupIds(sock, reply) {
+  const groups = await fetchGroups(sock);
+  if (!groups.length) return reply('*ⓘ No hay grupos*\n\nEl bot no pertenece a ningún grupo.');
+  const lines = groups.map((g, i) => `${i + 1}. *${g.name}*\n   ID: \`${g.id}\``);
+  return reply([
+    '',
+    '╭─「 *ID DE GRUPOS* 」',
+    '╰─ _Copiar JID para envío_',
+    '',
+    ...lines,
+    '',
+    '_Usa `#enviargrupo <número o id@g.us> <mensaje>` para enviar._',
+  ].join('\n'));
+}
+
+async function sendToGroup(sock, reply, body) {
+  const rest = body.trim().slice('#enviargrupo'.length).trim();
+  const spaceIdx = rest.indexOf(' ');
+  if (spaceIdx === -1) {
+    return reply('*ⓘ Uso correcto*\n\n› `#enviargrupo <número o id@g.us> <mensaje>`\n\nConsulta los grupos e IDs con `#idgrupos` o `#listagrupos`.');
+  }
+  const targetArg = rest.slice(0, spaceIdx).trim();
+  const msgText = rest.slice(spaceIdx + 1).trim();
+  if (!msgText) {
+    return reply('*⚠️ Mensaje vacío*\n\nEscribe el mensaje que deseas enviar al grupo.');
+  }
+
+  const groups = await fetchGroups(sock);
+  let target = null;
+
+  if (targetArg.endsWith('@g.us')) {
+    target = groups.find((g) => g.id === targetArg) || { id: targetArg, name: targetArg };
+  } else {
+    const n = Number(targetArg);
+    if (!Number.isInteger(n) || n < 1 || n > groups.length) {
+      return reply('*⚠️ Grupo no encontrado*\n\nEl número o ID de grupo no es válido. Consulta `#idgrupos`.');
+    }
+    target = groups[n - 1];
+  }
+
+  await sock.sendMessage(target.id, { text: msgText });
+  return reply(`*✅ Mensaje enviado*\n\n› Grupo: *${target.name}*\n› ID: \`${target.id}\``);
+}
+
 async function pickGroup(sock, reply, message, isGroup, arg, cmd) {
   if (!arg) {
     if (!isGroup) {
@@ -130,6 +174,10 @@ const ADMIN_MENU = [
   '   Activar o desactivar en privado.',
   '› *#listagrupos*',
   '   Consultar grupos.',
+  '› *#idgrupos*',
+  '   Ver ID (@g.us) de cada grupo.',
+  '› *#enviargrupo <número o id> <mensaje>*',
+  '   Enviar un mensaje a un grupo.',
   '› *#permitir <número>*',
   '   Permitir un grupo.',
   '› *#quitar <número>*',
@@ -257,9 +305,27 @@ function setDuration(reply, arg, arg2) {
 }
 
 const handler = async (message, sock, reply, isGroup, body) => {
-  if (body.trim().split(/\s+/, 1)[0].toLowerCase() === '#paquete') return setPack(reply, body);
+  const firstToken = body.trim().split(/\s+/, 1)[0].toLowerCase();
+  if (firstToken === '#paquete') return setPack(reply, body);
+  if (firstToken === '#enviargrupo') {
+    try {
+      return await sendToGroup(sock, reply, body);
+    } catch (e) {
+      logger.error(`Error en #enviargrupo: ${e?.stack || e}`);
+      return reply('*❌ Error al enviar mensaje*\n\nNo se pudo enviar el mensaje al grupo.');
+    }
+  }
+
   const [cmd, arg, arg2] = body.trim().toLowerCase().split(/\s+/);
   if (cmd === '#menu-owner') return reply(ADMIN_MENU);
+  if (cmd === '#idgrupos') {
+    try {
+      return await groupIds(sock, reply);
+    } catch (e) {
+      logger.error(`Error en #idgrupos: ${e?.stack || e}`);
+      return reply('*❌ Error al obtener IDs*\n\nNo se pudo consultar la lista de grupos.');
+    }
+  }
   if (cmd === '#duracion' || cmd === '#duración') return setDuration(reply, arg, arg2);
   const groupCmd = { '#listagrupos': listGroups, '#permitir': permit, '#quitar': remove }[cmd];
   if (groupCmd) {
@@ -281,7 +347,7 @@ const handler = async (message, sock, reply, isGroup, body) => {
 
 module.exports = {
   command: '#grupos',
-  aliases: ['#privado', '#limite', '#s-links', '#listagrupos', '#permitir', '#quitar', '#paquete', '#duracion', '#duración', '#menu-owner'],
+  aliases: ['#privado', '#limite', '#s-links', '#listagrupos', '#idgrupos', '#enviargrupo', '#permitir', '#quitar', '#paquete', '#duracion', '#duración', '#menu-owner'],
   ownerOnly: true,
   handler,
 };
