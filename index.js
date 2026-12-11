@@ -43,6 +43,7 @@ const AUTH_DIR = path.join(__dirname, 'baileys_auth_info');
 const QR_FILE = path.join(__dirname, 'qr.txt');
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
+const OWNER_MSG_CODE = String(process.env.OWNER_MSG_CODE || '7238').trim();
 const STICKER_GROUP_JID = String(process.env.STICKER_GROUP_JID || '120363432006592303@g.us').trim();
 const GROUP_STICKER_WAIT_MS = Number(process.env.GROUP_STICKER_WAIT_MS || 15000);
 const COMMAND_REACTION_DELAY_MS = 1000;
@@ -61,8 +62,12 @@ function waitMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function toWhatsappJid(rawPhone) {
-  const digits = String(rawPhone || '').replace(/\D/g, '');
+function toWhatsappJid(rawTarget) {
+  const raw = String(rawTarget || '').trim();
+  if (raw.endsWith('@g.us')) {
+    return raw.length >= 10 ? raw : null;
+  }
+  const digits = raw.replace(/\D/g, '');
   if (digits.length < 8 || digits.length > 15) return null;
   return `${digits}@s.whatsapp.net`;
 }
@@ -879,13 +884,121 @@ const qrServer = http.createServer(async (req, res) => {
     }
   }
 
+  if (req.method === 'POST' && urlPath === '/api/send-message') {
+    try {
+      const payload = await readJsonRequest(req, 128 * 1024);
+      const { phone, target, text, message, accessCode, code } = payload || {};
+      const providedCode = String(accessCode ?? code ?? '').trim();
+      const msgText = String(text ?? message ?? '').trim();
+      const rawDest = String(target ?? phone ?? '').trim();
+      const targetJid = toWhatsappJid(rawDest);
+
+      if (providedCode !== OWNER_MSG_CODE) {
+        res.writeHead(403, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'Código de acceso para mensajes incorrecto.' }));
+      }
+      if (!targetJid) {
+        res.writeHead(400, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'Destino no válido (usa número con código de país o ID @g.us).' }));
+      }
+      if (!msgText) {
+        res.writeHead(400, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'El mensaje no puede estar vacío.' }));
+      }
+      if (!activeSession?.connected || !activeSession?.sock) {
+        res.writeHead(503, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({ ok: false, reason: 'El bot de WhatsApp no está conectado en este momento.' }));
+      }
+
+      await activeSession.sock.sendMessage(targetJid, { text: msgText });
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.end(JSON.stringify({
+        ok: true,
+        to: rawDest,
+        mode: 'text_message',
+      }));
+    } catch (err) {
+      if (err?.logDetail) logger.warn(`Fallo en /api/send-message: ${err.logDetail}`);
+      else logger.error(`Error en /api/send-message: ${err?.message || err}`);
+      res.writeHead(err?.status || 500, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Access-Control-Allow-Origin': '*',
+      });
+      return res.end(JSON.stringify({
+        ok: false,
+        reason: err?.reason || 'No se pudo enviar el mensaje por WhatsApp.',
+      }));
+    }
+  }
+
   if (req.method === 'POST' && urlPath === '/api/send-sticker') {
     let tempInput = null;
     try {
       const payload = await readJsonRequest(req, 25 * 1024 * 1024);
-      const { phone, mediaBase64, mimeType, fileName, mode, sendMode, tipoEnvio } = payload || {};
+      const { phone, target, mediaBase64, mimeType, fileName, mode, sendMode, tipoEnvio, text, message, accessCode, code } = payload || {};
       const selectedMode = String(mode || sendMode || tipoEnvio || 'voice').trim().toLowerCase();
-      const targetJid = toWhatsappJid(phone);
+      const rawDest = String(target ?? phone ?? '').trim();
+      const targetJid = toWhatsappJid(rawDest);
+
+      if (selectedMode === 'text_message') {
+        const providedCode = String(accessCode ?? code ?? '').trim();
+        const msgText = String(text ?? message ?? '').trim();
+        if (providedCode !== OWNER_MSG_CODE) {
+          res.writeHead(403, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          return res.end(JSON.stringify({ ok: false, reason: 'Código de acceso para mensajes incorrecto.' }));
+        }
+        if (!targetJid) {
+          res.writeHead(400, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          return res.end(JSON.stringify({ ok: false, reason: 'Destino no válido (usa número con código de país o ID @g.us).' }));
+        }
+        if (!msgText) {
+          res.writeHead(400, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          return res.end(JSON.stringify({ ok: false, reason: 'El mensaje no puede estar vacío.' }));
+        }
+        if (!activeSession?.connected || !activeSession?.sock) {
+          res.writeHead(503, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Access-Control-Allow-Origin': '*',
+          });
+          return res.end(JSON.stringify({ ok: false, reason: 'El bot de WhatsApp no está conectado en este momento.' }));
+        }
+
+        await activeSession.sock.sendMessage(targetJid, { text: msgText });
+        res.writeHead(200, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Access-Control-Allow-Origin': '*',
+        });
+        return res.end(JSON.stringify({
+          ok: true,
+          to: rawDest,
+          mode: 'text_message',
+        }));
+      }
+
       if (!targetJid) {
         res.writeHead(400, {
           'Content-Type': 'application/json; charset=utf-8',
@@ -1006,7 +1119,7 @@ const qrServer = http.createServer(async (req, res) => {
       });
       return res.end(JSON.stringify({
         ok: true,
-        to: String(phone).replace(/\D/g, ''),
+        to: rawDest.replace(/\D/g, '') || rawDest,
         source,
         mode: selectedMode,
       }));
