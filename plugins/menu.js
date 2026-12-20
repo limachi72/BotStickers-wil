@@ -1,3 +1,5 @@
+'use strict';
+
 const { stickerSeconds } = require('../config/settings');
 
 const USER_MENU = [
@@ -43,6 +45,10 @@ const USER_MENU = [
   '   Lista los IDs (@g.us) de los grupos.',
   '› *#enviargrupo <id o número> <texto>*',
   '   Envía un mensaje a un grupo o chat.',
+  '› *#pausa / #reanudar*',
+  '   Silencia o reactiva el bot en el chat (dueño).',
+  '› *#estado-pausa*',
+  '   Muestra si el chat está pausado o activo.',
   '',
   '*ⓘ ¿Cómo usarlo?*',
   'Envía el comando junto a una foto o video, o responde al archivo con el comando correspondiente.',
