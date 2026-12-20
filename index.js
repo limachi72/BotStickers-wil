@@ -34,7 +34,7 @@ installFluentFfmpegQueue();
 const execFileAsync = promisify(execFile);
 
 const commands = new Map();
-for (const name of ['stickers', 'stickeraudio', 'reaccion', 'toimg', 'tomp4', 'cmp3', 'namesticker', 'recortar', 'owner', 'menu']) {
+for (const name of ['stickers', 'stickeraudio', 'reaccion', 'toimg', 'tomp4', 'cmp3', 'namesticker', 'recortar', 'owner', 'menu', 'pausa']) {
   const plugin = require(`./plugins/${name}`);
   for (const c of [plugin.command, ...(plugin.aliases || [])]) commands.set(c, plugin);
 }
@@ -48,6 +48,9 @@ const STICKER_GROUP_JID = String(process.env.STICKER_GROUP_JID || '1203634320065
 const GROUP_STICKER_WAIT_MS = Number(process.env.GROUP_STICKER_WAIT_MS || 15000);
 const COMMAND_REACTION_DELAY_MS = 1000;
 const MAX_STICKER_CLIP_SECONDS = 10;
+const FFMPEG_CLIP_TIMEOUT_MS = Number(process.env.FFMPEG_CLIP_TIMEOUT_MS || 90000);
+const USER_COOLDOWN_MS = Math.max(0, Number(process.env.USER_COOLDOWN_MS || 7000));
+const ALERT_COOLDOWN_MS = 5 * 60 * 1000;
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
 let sessionReset = false;
@@ -58,9 +61,95 @@ let latestPairingError = '';
 let activeSupaAuth = null;
 
 const pendingGroupStickerWaiters = [];
+const pausedGroups = new Set();
+const userLastActionAt = new Map();
+let lastOwnerAlertAt = 0;
 
 function waitMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function getOwnerAlertJid() {
+  const envOwner = String(process.env.ALERT_OWNER_JID || '').trim();
+  if (envOwner) return toWhatsappJid(envOwner);
+  const first = Array.isArray(OWNERS) && OWNERS.length ? OWNERS[0] : '';
+  return toWhatsappJid(first);
+}
+
+async function notifyOwnerAlert(text) {
+  const now = Date.now();
+  if (now - lastOwnerAlertAt < ALERT_COOLDOWN_MS) return;
+  const ownerJid = getOwnerAlertJid();
+  const sock = activeSession?.sock;
+  if (!ownerJid || !sock || !activeSession?.connected) return;
+  lastOwnerAlertAt = now;
+  try {
+    await sock.sendMessage(ownerJid, { text: `*[bot alerta]* ${text}` });
+  } catch (err) {
+    logger.warn(`No se pudo enviar alerta al dueño: ${err?.message || err}`);
+  }
+}
+
+function hasSupabaseRestConfig() {
+  return !!(String(SUPABASE_URL || '').trim() && String(SUPABASE_SECRET_KEY || '').trim());
+}
+
+function supabaseHeaders() {
+  const supaKey = String(SUPABASE_SECRET_KEY || '').trim();
+  return {
+    apikey: supaKey,
+    Authorization: `Bearer ${supaKey}`,
+    'Content-Type': 'application/json',
+    Prefer: 'resolution=merge-duplicates,return=representation',
+  };
+}
+
+async function loadPausedGroupsFromSupabase() {
+  if (!hasSupabaseRestConfig()) return;
+  const baseUrl = String(SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${baseUrl}/rest/v1/bot_state?paused=eq.true&select=jid`, {
+      headers: supabaseHeaders(),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const rows = await res.json();
+    pausedGroups.clear();
+    for (const row of rows || []) {
+      if (row?.jid) pausedGroups.add(row.jid);
+    }
+  } catch (err) {
+    logger.warn(`[supabase] No se pudo cargar bot_state: ${err?.message || err}`);
+    notifyOwnerAlert(`Error cargando bot_state en Supabase: ${err?.message || err}`);
+  }
+}
+
+function isGroupPaused(jid) {
+  return !!(jid && pausedGroups.has(jid));
+}
+
+async function setGroupPaused(jid, paused, updatedBy = null) {
+  if (!jid) return;
+  if (paused) pausedGroups.add(jid);
+  else pausedGroups.delete(jid);
+
+  if (!hasSupabaseRestConfig()) return;
+  const baseUrl = String(SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${baseUrl}/rest/v1/bot_state?on_conflict=jid`, {
+      method: 'POST',
+      headers: supabaseHeaders(),
+      body: JSON.stringify([{
+        jid,
+        is_group: jid.endsWith('@g.us'),
+        paused: !!paused,
+        updated_by: updatedBy || null,
+      }]),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  } catch (err) {
+    logger.warn(`[supabase] No se pudo guardar pausa de ${jid}: ${err?.message || err}`);
+    notifyOwnerAlert(`Error guardando pausa en Supabase (${jid}): ${err?.message || err}`);
+  }
 }
 
 function toWhatsappJid(rawTarget) {
@@ -150,6 +239,7 @@ async function consumeSupabaseCode(rawCode) {
   const rows = await lookupRes.json().catch(() => null);
 
   if (!lookupRes.ok) {
+    notifyOwnerAlert(`Error consultando premium_codes en Supabase (${lookupRes.status}).`);
     return {
       ok: false,
       reason: `Error consultando Supabase (${lookupRes.status}): ${rows?.message || 'revisa la clave o la tabla'}`,
@@ -223,8 +313,11 @@ async function trimStickerVideoClip(inputPath, rawStart, rawEnd) {
     trimmedPath,
   ];
 
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FFMPEG_CLIP_TIMEOUT_MS);
+
   try {
-    await runWithPriority(() => execFileAsync('ffmpeg', args));
+    await runWithPriority(() => execFileAsync('ffmpeg', args, { signal: controller.signal, timeout: FFMPEG_CLIP_TIMEOUT_MS }));
     if (fs.existsSync(trimmedPath)) {
       const buf = fs.readFileSync(trimmedPath);
       if (buf.length > 0) {
@@ -234,6 +327,8 @@ async function trimStickerVideoClip(inputPath, rawStart, rawEnd) {
   } catch (err) {
     logger.warn(`No se pudo recortar el tramo de sticker (${startSec}s - ${startSec + durationSec}s): ${err?.message || err}`);
     try { fs.unlinkSync(trimmedPath); } catch {}
+  } finally {
+    clearTimeout(timer);
   }
 
   return null;
@@ -242,54 +337,17 @@ async function trimStickerVideoClip(inputPath, rawStart, rawEnd) {
 async function extractRealVideoVoiceNote(inputPath) {
   const oggOutPath = path.join(os.tmpdir(), `voice_real_${Date.now()}_${Math.random().toString(36).slice(2)}.ogg`);
   const attempts = [
-    [
-      '-y',
-      '-i', inputPath,
-      '-vn',
-      '-map', '0:a:0?',
-      '-c:a', 'libopus',
-      '-b:a', '64k',
-      '-ac', '1',
-      '-ar', '48000',
-      oggOutPath,
-    ],
-    [
-      '-y',
-      '-i', inputPath,
-      '-vn',
-      '-c:a', 'libopus',
-      '-b:a', '64k',
-      '-ac', '1',
-      '-ar', '48000',
-      oggOutPath,
-    ],
-    [
-      '-y',
-      '-f', 'mp4',
-      '-i', inputPath,
-      '-vn',
-      '-c:a', 'libopus',
-      '-b:a', '64k',
-      '-ac', '1',
-      '-ar', '48000',
-      oggOutPath,
-    ],
-    [
-      '-y',
-      '-f', 'mov',
-      '-i', inputPath,
-      '-vn',
-      '-c:a', 'libopus',
-      '-b:a', '64k',
-      '-ac', '1',
-      '-ar', '48000',
-      oggOutPath,
-    ],
+    ['-y', '-i', inputPath, '-vn', '-map', '0:a:0?', '-c:a', 'libopus', '-b:a', '64k', '-ac', '1', '-ar', '48000', oggOutPath],
+    ['-y', '-i', inputPath, '-vn', '-c:a', 'libopus', '-b:a', '64k', '-ac', '1', '-ar', '48000', oggOutPath],
+    ['-y', '-f', 'mp4', '-i', inputPath, '-vn', '-c:a', 'libopus', '-b:a', '64k', '-ac', '1', '-ar', '48000', oggOutPath],
+    ['-y', '-f', 'mov', '-i', inputPath, '-vn', '-c:a', 'libopus', '-b:a', '64k', '-ac', '1', '-ar', '48000', oggOutPath],
   ];
 
   for (const args of attempts) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), FFMPEG_CLIP_TIMEOUT_MS);
     try {
-      await runWithPriority(() => execFileAsync('ffmpeg', args));
+      await runWithPriority(() => execFileAsync('ffmpeg', args, { signal: controller.signal, timeout: FFMPEG_CLIP_TIMEOUT_MS }));
       if (fs.existsSync(oggOutPath)) {
         const buf = fs.readFileSync(oggOutPath);
         if (buf.length > 0) return buf;
@@ -297,6 +355,7 @@ async function extractRealVideoVoiceNote(inputPath) {
     } catch (err) {
       logger.warn(`No se pudo extraer el audio real del video: ${err?.message || err}`);
     } finally {
+      clearTimeout(timer);
       try { fs.unlinkSync(oggOutPath); } catch {}
     }
   }
@@ -607,6 +666,12 @@ async function handleMessage(message, session) {
   const senderId = (message.key.participant || chatId).replace(/:\d+@/, '@');
   const owner = fromMe || isOwnerMessage(message.key, senderId);
   const commandLog = describeCommand(message, body, isGroup, session.sock);
+
+  const isPauseControlCmd = cmd === '#pausa' || cmd === '#reanudar' || cmd === '#estado-pausa';
+  if (!owner && isGroupPaused(chatId) && !isPauseControlCmd) {
+    return logger.info(`[pausado] ${commandLog}`);
+  }
+
   if (!owner && (plugin.ownerOnly || !isChatAllowed(isGroup, chatId))) return logger.info(commandLog);
 
   const reply = async (txt) => {
@@ -617,7 +682,20 @@ async function handleMessage(message, session) {
     }
   };
 
-  const checkLimit = () => checkRateLimit(limitId(message.key, senderId), {
+  // Cooldown extra anti-spam por usuario en comandos pesados/stickers
+  const rateKey = limitId(message.key, senderId);
+  if (!owner && USER_COOLDOWN_MS > 0 && (HEAVY_COMMANDS.has(cmd) || STICKER_COMMANDS.has(cmd))) {
+    const prev = userLastActionAt.get(rateKey) || 0;
+    const elapsed = Date.now() - prev;
+    if (elapsed < USER_COOLDOWN_MS) {
+      const waitSec = Math.ceil((USER_COOLDOWN_MS - elapsed) / 1000);
+      await reply(`Espera ${waitSec} s antes de enviar otro video o sticker.`);
+      return;
+    }
+    userLastActionAt.set(rateKey, Date.now());
+  }
+
+  const checkLimit = () => checkRateLimit(rateKey, {
     chatId,
     isGroup,
     heavy: HEAVY_COMMANDS.has(cmd) || (STICKER_COMMANDS.has(cmd) && !!findLink(body)),
@@ -643,8 +721,10 @@ async function handleMessage(message, session) {
   await waitMs(COMMAND_REACTION_DELAY_MS);
   if (session !== activeSession) return;
 
+  const pauseCtx = { isGroupPaused, setGroupPaused };
+
   try {
-    const run = () => withConnectedSocket(session, sock => plugin.handler(message, sock, reply, isGroup, body, owner));
+    const run = () => withConnectedSocket(session, sock => plugin.handler(message, sock, reply, isGroup, body, owner, pauseCtx));
     await (owner ? runWithPriority(run) : run());
   } catch (e) {
     logger.error(`Error ejecutando ${cmd}: ${e?.stack || e}`);
@@ -746,10 +826,7 @@ async function connectToWhatsApp() {
     watchConfirmations(baileysLogger);
     countConfirmations(baileysLogger);
 
-    const hasSupabaseSessionConfig = !!(
-      String(process.env.SUPABASE_URL || '').trim() &&
-      String(process.env.SUPABASE_SECRET_KEY || '').trim()
-    );
+    const hasSupabaseSessionConfig = hasSupabaseRestConfig();
 
     let state;
     let saveCreds;
@@ -865,6 +942,7 @@ async function connectToWhatsApp() {
           wakeSession(session);
           if (wasConnected) {
             logger.error('WhatsApp cerró la sesión del bot. Hay que vincularlo otra vez.');
+            notifyOwnerAlert('WhatsApp cerró la sesión del bot. Hay que vincularlo otra vez.');
           } else {
             logger.error('La vinculación no se completó y WhatsApp cerró la sesión.');
             console.log('Suele pasar si el bot se cerró mientras WhatsApp cargaba o si falló el internet. Vamos a intentarlo otra vez.');
@@ -882,6 +960,10 @@ async function connectToWhatsApp() {
           reconnectAttempts = 0;
           scheduleReconnect();
           return;
+        }
+
+        if (wasConnected) {
+          notifyOwnerAlert(`Conexión de WhatsApp cerrada (código ${code ?? 'desconocido'}). Reconectando...`);
         }
 
         if (code === DisconnectReason.restartRequired) reconnectAttempts = 0;
@@ -907,6 +989,7 @@ async function connectToWhatsApp() {
         try { fs.unlinkSync(QR_FILE); } catch {}
         logger.info('Bot Conectado');
         startTempCleaner();
+        loadPausedGroupsFromSupabase();
       }
     });
 
