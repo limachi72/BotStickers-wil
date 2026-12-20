@@ -252,6 +252,7 @@ async function convertToWebP(input, {
   const base = preFilter ? `${preFilter},${BASE_FILTER}` : BASE_FILTER;
   const middle = isVideo ? filepathTemp('stk_mid', '.mkv') : null;
   let best = null;
+  let compressed = false;
 
   try {
     const tried = new Set();
@@ -275,17 +276,18 @@ async function convertToWebP(input, {
       }
       const result = await fs.readFile(output);
       if (result.length <= target) {
-        if (!isVideo) return result;
+        if (!isVideo) return { buffer: result, compressed: level > 0 };
         fit = result;
         fitLevel = level;
         const up = bestUntried(first, level, result.length, level);
-        if (up < 0) return fit;
+        if (up < 0) return { buffer: fit, compressed: fitLevel > first };
         level = up;
         continue;
       }
+      compressed = true;
       if (fit) {
         const between = bestUntried(level + 1, fitLevel, result.length, level);
-        if (between < 0) return fit;
+        if (between < 0) return { buffer: fit, compressed: true };
         level = between;
         continue;
       }
@@ -297,7 +299,7 @@ async function convertToWebP(input, {
       for (const seconds of SHORTER_SECONDS.filter((s) => s < maxSeconds)) {
         await runFfmpeg(middle, [...videoOpts(last, seconds), ...extra], output, 'webp', `fps=${VIDEO_LEVELS[last].fps}`);
         const result = await fs.readFile(output);
-        if (result.length <= target) return result;
+        if (result.length <= target) return { buffer: result, compressed: true };
         if (result.length < best.length) best = result;
       }
     }
@@ -312,12 +314,12 @@ async function convertToWebP(input, {
           `pad=${STICKER_SIZE}:${STICKER_SIZE}:(ow-iw)/2:(oh-ih)/2:color=0x00000000`;
         await runFfmpeg(middle, [...videoOpts(last, maxSeconds), ...extra], output, 'webp', filter);
         const result = await fs.readFile(output);
-        if (result.length <= target) return result;
+        if (result.length <= target) return { buffer: result, compressed: true };
         if (result.length < best.length) best = result;
       }
     }
     logger.warn(`Sticker quedó en ${(best.length / 1024).toFixed(0)}KB tras máxima compresión`);
-    return best;
+    return { buffer: best, compressed: true };
   } finally {
     await fs.unlink(output).catch(() => {});
     if (middle) await fs.unlink(middle).catch(() => {});
@@ -449,28 +451,38 @@ function getErrorMessage(error) {
   return '*❌ Error al crear el sticker*\n\nOcurrió un error durante el procesamiento.';
 }
 
+function buildAdjustNotice(isVideo, rawLength, maxSeconds, compressed) {
+  const notes = [];
+  if (isVideo && rawLength > maxSeconds) notes.push(`recortado a ${maxSeconds} s`);
+  if (compressed) notes.push('comprimido para WhatsApp');
+  return notes.length ? `ⓘ Ajuste: ${notes.join(' y ')}.` : null;
+}
+
 async function makeAndSendSticker({
   sock, message, reply, input, isVideo, overlayText, withSound, creatorName, seconds, preFilter, maxSeconds, targetJid = null,
 }) {
   const jid = message.key.remoteJid;
-  const length = isVideo ? Math.min((await videoLength(input)) || seconds || maxSeconds, maxSeconds) : 0;
+  const rawLength = isVideo ? ((await videoLength(input)) || Number(seconds) || maxSeconds) : 0;
+  const length = isVideo ? Math.min(rawLength, maxSeconds) : 0;
   const audioJob = withSound ? extractAudio(input, length) : null;
   const convert = (lite) => convertToWebP(input, {
     isVideo, overlayText, canShorten: !withSound, preFilter, maxSeconds, first: startLevel(length), lite,
   });
-  const webpBuffer = await convert(false).catch((error) => {
+  const converted = await convert(false).catch((error) => {
     if (!error.systemKill) throw error;
     logger.warn('Reintentando el sticker con ajustes más ligeros.');
     return convert(true);
-  }).finally(() => audioJob);
+  });
   const sound = await audioJob;
-  const sticker = await addExifMetadata(webpBuffer, creatorName);
+  const sticker = await addExifMetadata(converted.buffer, creatorName);
+  const notice = buildAdjustNotice(isVideo, rawLength, maxSeconds, converted.compressed);
 
   if (sound) {
     await withUploadRetry(sock, () => sendSoundSticker(sock, jid, { sticker, ...sound }, { quoted: message }));
     if (targetJid) {
       await withUploadRetry(sock, () => sendSoundSticker(sock, targetJid, { sticker, ...sound }));
     }
+    if (notice) await reply(notice);
     return sendReaction(sock, message, '✅');
   }
   if (withSound) await reply('*ⓘ Video sin audio*\n\nEl video no contiene audio. Se convertirá en un sticker normal.');
@@ -482,6 +494,7 @@ async function makeAndSendSticker({
       : Promise.resolve(),
     sendReaction(sock, message, '✅'),
   ]);
+  if (notice) await reply(notice);
 }
 
 /** #s <link> [completo] ["texto"]: baja el video del link y lo vuelve sticker centrado. */
@@ -547,7 +560,8 @@ const queueReply = (reply) => (ahead) => reply(
 
 const sizeText = (bytes) => `*⚠️ Límite de tamaño excedido*\n\n› Tamaño del archivo: ${(bytes / 1048576).toFixed(1)} MB\n› Límite permitido: ${MAX_FILE_SIZE / 1048576} MB\n\n_Reduce el tamaño del archivo e inténtalo de nuevo._`;
 
-const handler = async (message, sock, reply, _isGroup, _body, owner = false, targetJid = null) => {
+const handler = async (message, sock, reply, _isGroup, _body, owner = false, extraArg = null) => {
+  const targetJid = typeof extraArg === 'string' ? extraArg : null;
   const jid = message.key.remoteJid;
   const body = getMessageContent(message);
   const withSound = body.split(/\s+/, 1)[0].toLowerCase() === '#s+a';
