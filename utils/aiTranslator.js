@@ -127,5 +127,6 @@ async function assistNursingQuery(text = '') {
 module.exports = {
   parseLocalCommand,
   translateToCommand,
+  translateToNursingCommand: translateToCommand,
   assistNursingQuery,
 };
