@@ -29,7 +29,11 @@ const { logUploadErrors, uploadAgent } = require('./utils/mediaUpload');
 const { useKeyWriteBehind, discardPendingKeys, installExitFlush } = require('./utils/keyWriteBehind');
 const { installFluentFfmpegQueue, runWithPriority } = require('./utils/ffmpegQueue');
 const { useSupabaseAuthState } = require('./utils/supabaseAuthState');
-const { translateToNursingCommand } = require('./utils/aiTranslator');
+const aiTranslator = require('./utils/aiTranslator');
+const translateToNursingCommand = aiTranslator.translateToNursingCommand;
+const replyWithNursingAi = typeof aiTranslator.replyWithNursingAi === 'function'
+  ? aiTranslator.replyWithNursingAi
+  : null;
 installFluentFfmpegQueue();
 
 const execFileAsync = promisify(execFile);
@@ -784,16 +788,34 @@ async function handleMessage(message, session) {
     if (owner || Date.now() - prevAi >= AI_TRANSLATE_COOLDOWN_MS) {
       aiTranslateLastAt.set(rateKeyAi, Date.now());
       try {
-        const translated = await translateToNursingCommand(body);
-        if (!translated) {
-          logger.warn('[aiTranslator] Respuesta vacía o no traducida.');
-          if (owner) await reply('IA: no devolvió un comando válido (revisa el modelo, el prompt o GEMINI_API_KEY).');
+        if (replyWithNursingAi) {
+          const result = await replyWithNursingAi(body);
+          if (result?.kind === 'command') {
+            body = result.command;
+            cmd = body.split(/\s+/, 1)[0].toLowerCase();
+            plugin = commands.get(cmd);
+            if (!plugin && owner) {
+              await reply(`IA tradujo a "${body}", pero no existe ese comando.`);
+            }
+          } else if (result?.kind === 'note') {
+            await reply(result.text);
+            return;
+          } else {
+            logger.warn('[aiTranslator] Respuesta vacía o no traducida.');
+            if (owner) await reply('IA: no devolvió un comando válido (revisa el modelo, el prompt o GEMINI_API_KEY).');
+          }
         } else {
-          body = translated;
-          cmd = body.split(/\s+/, 1)[0].toLowerCase();
-          plugin = commands.get(cmd);
-          if (!plugin && owner) {
-            await reply(`IA tradujo a "${body}", pero no existe ese comando.`);
+          const translated = await translateToNursingCommand(body);
+          if (!translated) {
+            logger.warn('[aiTranslator] Respuesta vacía o no traducida.');
+            if (owner) await reply('IA: no devolvió un comando válido (revisa el modelo, el prompt o GEMINI_API_KEY).');
+          } else {
+            body = translated;
+            cmd = body.split(/\s+/, 1)[0].toLowerCase();
+            plugin = commands.get(cmd);
+            if (!plugin && owner) {
+              await reply(`IA tradujo a "${body}", pero no existe ese comando.`);
+            }
           }
         }
       } catch (err) {
