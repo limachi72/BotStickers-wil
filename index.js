@@ -762,14 +762,18 @@ async function handleMessage(message, session) {
   let cmd = body.split(/\s+/, 1)[0].toLowerCase();
   let plugin = commands.get(cmd);
 
+  const reply = async (txt) => {
+    try {
+      return await session.sock.sendMessage(chatId, { text: `*[bot]* ${txt}` }, { quoted: message });
+    } catch (err) {
+      logger.error(`Error en reply: ${err.message}`);
+    }
+  };
+
   // Cualquiera puede activar la IA en modo enfermería con la clave 7238 (persistido en Supabase)
   if (mode === 'enfermeria' && body === AI_UNLOCK_CODE) {
     await setAiUnlockedForChat(chatId, true, senderId);
-    await session.sock.sendMessage(
-      chatId,
-      { text: '*[bot]* IA de enfermería activada para este chat. Ya puedes escribir consultas en lenguaje natural.' },
-      { quoted: message }
-    );
+    await reply('IA de enfermería activada para este chat. Ya puedes escribir consultas en lenguaje natural.');
     return;
   }
 
@@ -781,13 +785,21 @@ async function handleMessage(message, session) {
       aiTranslateLastAt.set(rateKeyAi, Date.now());
       try {
         const translated = await translateToNursingCommand(body);
-        if (translated) {
+        if (!translated) {
+          logger.warn('[aiTranslator] Respuesta vacía o no traducida.');
+          if (owner) await reply('IA: no devolvió un comando válido (revisa el modelo, el prompt o GEMINI_API_KEY).');
+        } else {
           body = translated;
           cmd = body.split(/\s+/, 1)[0].toLowerCase();
           plugin = commands.get(cmd);
+          if (!plugin && owner) {
+            await reply(`IA tradujo a "${body}", pero no existe ese comando.`);
+          }
         }
       } catch (err) {
-        logger.warn(`[aiTranslator] Error: ${err?.message || err}`);
+        const msg = err?.message || String(err);
+        logger.warn(`[aiTranslator] Error: ${msg}`);
+        if (owner) await reply(`Error IA: ${msg.slice(0, 180)}`);
       }
     }
   }
@@ -795,14 +807,6 @@ async function handleMessage(message, session) {
   if (!plugin) return;
 
   const commandLog = describeCommand(message, body, isGroup, session.sock);
-
-  const reply = async (txt) => {
-    try {
-      return await session.sock.sendMessage(chatId, { text: `*[bot]* ${txt}` }, { quoted: message });
-    } catch (err) {
-      logger.error(`Error en reply: ${err.message}`);
-    }
-  };
 
   if (
     mode === 'enfermeria' &&
