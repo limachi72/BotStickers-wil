@@ -34,10 +34,23 @@ installFluentFfmpegQueue();
 const execFileAsync = promisify(execFile);
 
 const commands = new Map();
-for (const name of ['stickers', 'stickeraudio', 'reaccion', 'toimg', 'tomp4', 'cmp3', 'namesticker', 'recortar', 'owner', 'menu', 'pausa', 'status']) {
+for (const name of [
+  'stickers', 'stickeraudio', 'reaccion', 'toimg', 'tomp4', 'cmp3',
+  'namesticker', 'recortar', 'owner', 'menu', 'pausa', 'status',
+  'enfermeria', 'modo_turno',
+]) {
   const plugin = require(`./plugins/${name}`);
   for (const c of [plugin.command, ...(plugin.aliases || [])]) commands.set(c, plugin);
 }
+
+const NURSING_COMMANDS = new Set([
+  '#enfermeria', '#dosis', '#mezcla', '#aligacion',
+  '#microgotas', '#ugtt', '#goteo', '#signos', '#sv', '#imc', '#glasgow',
+]);
+const MODE_CONTROL_COMMANDS = new Set([
+  '#modo-enfermeria', '#turno-enf', '#modo-normal',
+  '#turno-normal', '#modo-estado', '#turno-estado',
+]);
 
 const AUTH_DIR = path.join(__dirname, 'baileys_auth_info');
 const QR_FILE = path.join(__dirname, 'qr.txt');
@@ -63,6 +76,7 @@ let activeSupaAuth = null;
 
 const pendingGroupStickerWaiters = [];
 const pausedGroups = new Set();
+const chatModes = new Map();
 const userLastActionAt = new Map();
 const ownerDenyNoticeAt = new Map();
 let lastOwnerAlertAt = 0;
@@ -111,18 +125,52 @@ function supabaseHeaders() {
   };
 }
 
+function getChatMode(jid) {
+  return jid && chatModes.get(jid) === 'enfermeria' ? 'enfermeria' : 'normal';
+}
+
+async function setChatMode(jid, mode, updatedBy = null) {
+  if (!jid) return;
+  const normalized = mode === 'enfermeria' ? 'enfermeria' : 'normal';
+  if (normalized === 'enfermeria') chatModes.set(jid, 'enfermeria');
+  else chatModes.delete(jid);
+
+  if (!hasSupabaseRestConfig()) return;
+  const baseUrl = String(SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${baseUrl}/rest/v1/bot_state?on_conflict=jid`, {
+      method: 'POST',
+      headers: supabaseHeaders(),
+      body: JSON.stringify([{
+        jid,
+        is_group: jid.endsWith('@g.us'),
+        paused: isGroupPaused(jid),
+        mode: normalized,
+        updated_by: updatedBy || null,
+      }]),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  } catch (err) {
+    logger.warn(`[supabase] No se pudo guardar modo de ${jid}: ${err?.message || err}`);
+    notifyOwnerAlert(`Error guardando modo en Supabase (${jid}): ${err?.message || err}`);
+  }
+}
+
 async function loadPausedGroupsFromSupabase() {
   if (!hasSupabaseRestConfig()) return;
   const baseUrl = String(SUPABASE_URL || '').trim().replace(/\/+$/, '');
   try {
-    const res = await fetch(`${baseUrl}/rest/v1/bot_state?paused=eq.true&select=jid`, {
+    const res = await fetch(`${baseUrl}/rest/v1/bot_state?select=jid,paused,mode`, {
       headers: supabaseHeaders(),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const rows = await res.json();
     pausedGroups.clear();
+    chatModes.clear();
     for (const row of rows || []) {
-      if (row?.jid) pausedGroups.add(row.jid);
+      if (!row?.jid) continue;
+      if (row.paused) pausedGroups.add(row.jid);
+      if (row.mode === 'enfermeria') chatModes.set(row.jid, 'enfermeria');
     }
   } catch (err) {
     logger.warn(`[supabase] No se pudo cargar bot_state: ${err?.message || err}`);
@@ -149,6 +197,7 @@ async function setGroupPaused(jid, paused, updatedBy = null) {
         jid,
         is_group: jid.endsWith('@g.us'),
         paused: !!paused,
+        mode: getChatMode(jid),
         updated_by: updatedBy || null,
       }]),
     });
@@ -694,6 +743,14 @@ async function handleMessage(message, session) {
     }
   };
 
+  if (
+    getChatMode(chatId) === 'enfermeria' &&
+    !NURSING_COMMANDS.has(cmd) &&
+    !MODE_CONTROL_COMMANDS.has(cmd)
+  ) {
+    return logger.info(`[modo-enfermeria] ${commandLog}`);
+  }
+
   const isPauseControlCmd = cmd === '#pausa' || cmd === '#reanudar' || cmd === '#estado-pausa';
   if (!owner && isGroupPaused(chatId) && !isPauseControlCmd) {
     return logger.info(`[pausado] ${commandLog}`);
@@ -748,7 +805,7 @@ async function handleMessage(message, session) {
   await waitMs(COMMAND_REACTION_DELAY_MS);
   if (session !== activeSession) return;
 
-  const pauseCtx = { isGroupPaused, setGroupPaused, getActiveSession };
+  const pauseCtx = { isGroupPaused, setGroupPaused, getActiveSession, getChatMode, setChatMode };
 
   try {
     const run = () => withConnectedSocket(session, sock => plugin.handler(message, sock, reply, isGroup, body, owner, pauseCtx));
