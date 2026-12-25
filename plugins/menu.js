@@ -49,6 +49,8 @@ const USER_MENU = [
   '   Silencia o reactiva el bot en el chat (dueño).',
   '› *#estado-pausa*',
   '   Muestra si el chat está pausado o activo.',
+  '› *#status / #ping / #estado*',
+  '   Muestra uptime, RAM y conexión a Supabase (dueño).',
   '',
   '*ⓘ ¿Cómo usarlo?*',
   'Envía el comando junto a una foto o video, o responde al archivo con el comando correspondiente.',
