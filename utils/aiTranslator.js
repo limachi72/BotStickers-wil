@@ -1,14 +1,25 @@
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
 
+const ALLOWED_COMMANDS = new Set([
+  '#dosis',
+  '#mezcla',
+  '#microgotas',
+  '#signos',
+  '#goteo',
+  '#imc',
+  '#glasgow',
+]);
+
 const COMMAND_PROMPT = `
 Eres un traductor de comandos para un bot de enfermería en WhatsApp.
 Devuelve ÚNICAMENTE un JSON válido (sin markdown, sin explicaciones).
+Comandos permitidos: #dosis, #mezcla, #microgotas, #signos, #goteo, #imc, #glasgow.
 Formatos posibles:
-- {"command":"mezcla","args":"500 9 5 10"}
-- {"command":"goteo","args":"..."}
+- {"command":"#mezcla","args":"500 9 5 10"}
+- {"command":"#goteo","args":"..."}
 - {"command":"none"}
-Si el mensaje no corresponde a un comando claro, devuelve {"command":"none"}.
+Si el mensaje no corresponde a uno de esos comandos, devuelve {"command":"none"}.
 `.trim();
 
 const ASSIST_PROMPT = `
@@ -61,14 +72,23 @@ async function callGemini({ systemPrompt, userText, maxOutputTokens = 180, tempe
   return parts.map((p) => p?.text || '').join('').trim();
 }
 
+function normalizeCommandName(cmd = '') {
+  const trimmed = String(cmd).trim().toLowerCase();
+  if (!trimmed || trimmed === 'none') return '';
+  const withHash = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
+  return ALLOWED_COMMANDS.has(withHash) ? withHash : '';
+}
+
 function parseLocalCommand(text = '') {
   const clean = String(text).trim();
   if (!clean) return null;
 
-  const mezclaMatch = clean.match(/mezcl\w*\s+(\d+)\s*(?:al|a)\s*(\d+)\s*(?:con|y)?\s*(\d+)\s*(?:y|,|\s)+(\d+)/i);
+  const mezclaMatch = clean.match(
+    /mezcl\w*\s+(\d+)\s*(?:al|a)\s*(\d+)\s*(?:con|y)?\s*(\d+)\s*(?:y|,|\s)+(\d+)/i
+  );
   if (mezclaMatch) {
     return {
-      command: 'mezcla',
+      command: '#mezcla',
       args: `${mezclaMatch[1]} ${mezclaMatch[2]} ${mezclaMatch[3]} ${mezclaMatch[4]}`,
     };
   }
@@ -81,7 +101,7 @@ async function translateToCommand(text = '') {
   if (local) return local;
 
   if (!GEMINI_API_KEY) {
-    return { command: 'none' };
+    return { command: 'none', args: '' };
   }
 
   try {
@@ -93,23 +113,26 @@ async function translateToCommand(text = '') {
     });
     const cleaned = raw.replace(/```json|```/gi, '').trim();
     const parsed = JSON.parse(cleaned);
-    if (parsed && typeof parsed.command === 'string') {
+    const normalized = normalizeCommandName(parsed?.command);
+
+    if (normalized) {
       return {
-        command: parsed.command,
-        args: typeof parsed.args === 'string' ? parsed.args : '',
+        command: normalized,
+        args: typeof parsed.args === 'string' ? parsed.args.trim() : '',
       };
     }
   } catch (err) {
     console.warn(`[aiTranslator] Error: ${err.message}`);
   }
 
-  return { command: 'none' };
+  return { command: 'none', args: '' };
 }
 
 async function translateToNursingCommand(text = '') {
   const result = await translateToCommand(text);
-  if (!result || result.command === 'none') return '';
-  return result.args ? `${result.command} ${result.args}` : result.command;
+  const cmd = normalizeCommandName(result?.command);
+  if (!cmd) return '';
+  return result.args ? `${cmd} ${result.args}` : cmd;
 }
 
 async function assistNursingQuery(text = '') {
