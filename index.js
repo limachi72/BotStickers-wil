@@ -34,7 +34,7 @@ installFluentFfmpegQueue();
 const execFileAsync = promisify(execFile);
 
 const commands = new Map();
-for (const name of ['stickers', 'stickeraudio', 'reaccion', 'toimg', 'tomp4', 'cmp3', 'namesticker', 'recortar', 'owner', 'menu', 'pausa']) {
+for (const name of ['stickers', 'stickeraudio', 'reaccion', 'toimg', 'tomp4', 'cmp3', 'namesticker', 'recortar', 'owner', 'menu', 'pausa', 'status']) {
   const plugin = require(`./plugins/${name}`);
   for (const c of [plugin.command, ...(plugin.aliases || [])]) commands.set(c, plugin);
 }
@@ -50,6 +50,7 @@ const COMMAND_REACTION_DELAY_MS = 1000;
 const MAX_STICKER_CLIP_SECONDS = 10;
 const FFMPEG_CLIP_TIMEOUT_MS = Number(process.env.FFMPEG_CLIP_TIMEOUT_MS || 90000);
 const USER_COOLDOWN_MS = Math.max(0, Number(process.env.USER_COOLDOWN_MS || 7000));
+const OWNER_DENY_NOTICE_COOLDOWN_MS = Math.max(5000, Number(process.env.OWNER_DENY_NOTICE_COOLDOWN_MS || 30000));
 const ALERT_COOLDOWN_MS = 5 * 60 * 1000;
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
@@ -63,6 +64,7 @@ let activeSupaAuth = null;
 const pendingGroupStickerWaiters = [];
 const pausedGroups = new Set();
 const userLastActionAt = new Map();
+const ownerDenyNoticeAt = new Map();
 let lastOwnerAlertAt = 0;
 
 function waitMs(ms) {
@@ -76,12 +78,17 @@ function getOwnerAlertJid() {
   return toWhatsappJid(first);
 }
 
+function getActiveSession() {
+  return activeSession;
+}
+
 async function notifyOwnerAlert(text) {
   const now = Date.now();
   if (now - lastOwnerAlertAt < ALERT_COOLDOWN_MS) return;
   const ownerJid = getOwnerAlertJid();
-  const sock = activeSession?.sock;
-  if (!ownerJid || !sock || !activeSession?.connected) return;
+  const session = getActiveSession();
+  const sock = session?.sock;
+  if (!ownerJid || !sock || !session?.connected) return;
   lastOwnerAlertAt = now;
   try {
     await sock.sendMessage(ownerJid, { text: `*[bot alerta]* ${text}` });
@@ -649,6 +656,18 @@ function describeCommand(message, body, isGroup, sourceSock) {
   return `En ${where}: ${text}`;
 }
 
+function shouldSendOwnerDenyNotice(chatId, senderId, cmd) {
+  const key = `${chatId}|${senderId}|${cmd}`;
+  const now = Date.now();
+  const prev = ownerDenyNoticeAt.get(key) || 0;
+  if (now - prev < OWNER_DENY_NOTICE_COOLDOWN_MS) return false;
+  ownerDenyNoticeAt.set(key, now);
+  if (ownerDenyNoticeAt.size > 1000) {
+    ownerDenyNoticeAt.delete(ownerDenyNoticeAt.keys().next().value);
+  }
+  return true;
+}
+
 async function handleMessage(message, session) {
   if (!message?.message) return;
   const fromMe = !!message.key.fromMe;
@@ -667,13 +686,6 @@ async function handleMessage(message, session) {
   const owner = fromMe || isOwnerMessage(message.key, senderId);
   const commandLog = describeCommand(message, body, isGroup, session.sock);
 
-  const isPauseControlCmd = cmd === '#pausa' || cmd === '#reanudar' || cmd === '#estado-pausa';
-  if (!owner && isGroupPaused(chatId) && !isPauseControlCmd) {
-    return logger.info(`[pausado] ${commandLog}`);
-  }
-
-  if (!owner && (plugin.ownerOnly || !isChatAllowed(isGroup, chatId))) return logger.info(commandLog);
-
   const reply = async (txt) => {
     try {
       return await session.sock.sendMessage(chatId, { text: `*[bot]* ${txt}` }, { quoted: message });
@@ -681,6 +693,21 @@ async function handleMessage(message, session) {
       logger.error(`Error en reply: ${err.message}`);
     }
   };
+
+  const isPauseControlCmd = cmd === '#pausa' || cmd === '#reanudar' || cmd === '#estado-pausa';
+  if (!owner && isGroupPaused(chatId) && !isPauseControlCmd) {
+    return logger.info(`[pausado] ${commandLog}`);
+  }
+
+  if (!owner && plugin.ownerOnly) {
+    logger.info(`[solo-dueno] ${commandLog}`);
+    if (shouldSendOwnerDenyNotice(chatId, senderId, cmd)) {
+      await reply('Este comando solo está disponible para el dueño.');
+    }
+    return;
+  }
+
+  if (!owner && !isChatAllowed(isGroup, chatId)) return logger.info(commandLog);
 
   // Cooldown extra anti-spam por usuario en comandos pesados/stickers
   const rateKey = limitId(message.key, senderId);
@@ -721,7 +748,7 @@ async function handleMessage(message, session) {
   await waitMs(COMMAND_REACTION_DELAY_MS);
   if (session !== activeSession) return;
 
-  const pauseCtx = { isGroupPaused, setGroupPaused };
+  const pauseCtx = { isGroupPaused, setGroupPaused, getActiveSession };
 
   try {
     const run = () => withConnectedSocket(session, sock => plugin.handler(message, sock, reply, isGroup, body, owner, pauseCtx));
