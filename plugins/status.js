@@ -3,6 +3,7 @@
 const os = require('os');
 const { getSetting } = require('../config/settings');
 const { sendReaction } = require('../utils/common');
+const logger = require('../utils/logger');
 
 function formatUptime(seconds) {
   const s = Math.floor(seconds);
@@ -58,39 +59,45 @@ const handler = async (message, sock, reply, isGroup, _body, owner = false, ctx 
     return reply('*Solo el dueño* puede ver el estado del sistema.');
   }
 
-  await sendReaction(sock, message, '⏳');
+  try {
+    await sendReaction(sock, message, '⏳');
 
-  const mem = process.memoryUsage();
-  const supa = await checkSupabase();
-  const isPausedHere = typeof ctx?.isGroupPaused === 'function'
-    ? Boolean(ctx.isGroupPaused(jid))
-    : null;
+    const mem = process.memoryUsage();
+    const supa = await checkSupabase();
+    const isPausedHere = typeof ctx?.isGroupPaused === 'function'
+      ? Boolean(ctx.isGroupPaused(jid))
+      : null;
 
-  const lines = [
-    '📊 *Estado del Bot*',
-    '',
-    `› *Uptime:* ${formatUptime(process.uptime())}`,
-    `› *RAM usada (RSS):* ${mb(mem.rss)}`,
-    `› *Heap:* ${mb(mem.heapUsed)} / ${mb(mem.heapTotal)}`,
-    `› *Node:* ${process.version} (${os.platform()})`,
-    `› *Supabase:* ${supa.text}`,
-    `› *Links:* ${getSetting('links') === false ? 'Desactivados' : 'Activos'}`,
-  ];
+    const lines = [
+      '📊 *Estado del Bot*',
+      '',
+      `› *Uptime:* ${formatUptime(process.uptime())}`,
+      `› *RAM usada (RSS):* ${mb(mem.rss)}`,
+      `› *Heap:* ${mb(mem.heapUsed)} / ${mb(mem.heapTotal)}`,
+      `› *Node:* ${process.version} (${os.platform()})`,
+      `› *Supabase:* ${supa.text}`,
+      `› *Links:* ${getSetting('links') === false ? 'Desactivados' : 'Activos'}`,
+    ];
 
-  if (isGroup && isPausedHere !== null) {
-    lines.push(`› *Este grupo:* ${isPausedHere ? '⏸️ Pausado' : '▶️ Activo'}`);
+    if (isGroup && isPausedHere !== null) {
+      lines.push(`› *Este grupo:* ${isPausedHere ? '⏸️ Pausado' : '▶️ Activo'}`);
+    }
+
+    if (Array.isArray(supa.paused)) {
+      lines.push(
+        supa.paused.length
+          ? `› *Grupos pausados (${supa.paused.length}):*\n${supa.paused.map((g) => `   • ${g}`).join('\n')}`
+          : '› *Grupos pausados:* Ninguno',
+      );
+    }
+
+    await reply(lines.join('\n'));
+    await sendReaction(sock, message, '✅');
+  } catch (err) {
+    logger.error(`[#status] Error: ${err?.stack || err}`);
+    await sendReaction(sock, message, '❌').catch(() => {});
+    await reply('*❌ Error al obtener el estado.*').catch(() => {});
   }
-
-  if (Array.isArray(supa.paused)) {
-    lines.push(
-      supa.paused.length
-        ? `› *Grupos pausados (${supa.paused.length}):*\n${supa.paused.map((g) => `   • ${g}`).join('\n')}`
-        : '› *Grupos pausados:* Ninguno',
-    );
-  }
-
-  await reply(lines.join('\n'));
-  await sendReaction(sock, message, '✅');
 };
 
 module.exports = {
