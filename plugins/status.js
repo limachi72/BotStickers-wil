@@ -30,7 +30,7 @@ async function checkSupabase() {
 
   const start = Date.now();
   try {
-    const res = await fetch(`${url.replace(/\/$/, '')}/rest/v1/bot_state?select=group_jid,paused`, {
+    const res = await fetch(`${url.replace(/\/$/, '')}/rest/v1/bot_state?select=jid,paused`, {
       method: 'GET',
       headers: {
         apikey: key,
@@ -43,7 +43,7 @@ async function checkSupabase() {
 
     const rows = await res.json().catch(() => []);
     const paused = Array.isArray(rows)
-      ? rows.filter((r) => r?.paused === true).map((r) => r.group_jid)
+      ? rows.filter((r) => r?.paused === true).map((r) => r?.jid || r?.group_jid).filter(Boolean)
       : [];
     return { ok: true, text: `Conectado (${ms} ms)`, paused };
   } catch (err) {
