@@ -18,22 +18,24 @@ const ALLOWED_PREFIXES = [
   '#menu-enfermeria',
 ];
 
-const SYSTEM_PROMPT = `Eres un traductor estricto de consultas de enfermería a comandos del bot.
-Devuelve ÚNICAMENTE UNA línea con el comando exacto, sin markdown, sin explicaciones y sin texto extra.
-Si no puedes mapearlo con seguridad, responde exactamente: NONE
-
-Reglas de conversión:
-- "mil" = 1000, "millón" / "millon" = 1000000.
-- Tipo A (mg -> ml): #dosis <indicada> <conc_frasco> <ml_frasco> mg <farmaco>
-  Ej: "amoxi 180 mg, frasco 250/5" -> #dosis 180 250 5 mg amoxi
-- Tipo B (UI -> ml): #dosis <indicada_ui> <conc_frasco_ui> <ml_frasco> UI <farmaco>
-  Ej: "peni proca 260 mil UI, frasco 400 mil en 5" -> #dosis 260000 400000 5 UI peni_proca
-  Ej: "500 mil UI peni EV, frasco 1 millón/10 ml" -> #dosis 500000 1000000 10 UI peni_EV
-- Tipo C (mezcla dextrosa): #mezcla <vol_ml> <pct_deseado> <pct_menor> <pct_mayor>
-  Ej: "dx 7% 130 ml con 5 y 10" -> #mezcla 130 7 5 10
-- Tipo D (microgotas): #microgotas <vol_ml> <horas>
-  Ej: "130 ml en 6 h microgotas" -> #microgotas 130 6
-  Ej: "Se prescribe pasar 120 ml de solución salina en 4 horas con microgotero" -> #microgotas 120 4`;
+const SYSTEM_PROMPT = [
+  'Eres un traductor estricto de consultas de enfermería a comandos del bot.',
+  'Devuelve ÚNICAMENTE UNA línea con el comando exacto, sin markdown, sin explicaciones y sin texto extra.',
+  'Si no puedes mapearlo con seguridad, responde exactamente: NONE',
+  '',
+  'Reglas de conversión:',
+  '- "mil" = 1000, "millón" / "millon" = 1000000.',
+  '- Tipo A (mg -> ml): #dosis <indicada> <conc_frasco> <ml_frasco> mg <farmaco>',
+  '  Ej: "amoxi 180 mg, frasco 250/5" -> #dosis 180 250 5 mg amoxi',
+  '- Tipo B (UI -> ml): #dosis <indicada_ui> <conc_frasco_ui> <ml_frasco> UI <farmaco>',
+  '  Ej: "peni proca 260 mil UI, frasco 400 mil en 5" -> #dosis 260000 400000 5 UI peni_proca',
+  '  Ej: "500 mil UI peni EV, frasco 1 millón/10 ml" -> #dosis 500000 1000000 10 UI peni_EV',
+  '- Tipo C (mezcla dextrosa): #mezcla <vol_ml> <pct_deseado> <pct_menor> <pct_mayor>',
+  '  Ej: "dx 7% 130 ml con 5 y 10" -> #mezcla 130 7 5 10',
+  '- Tipo D (microgotas): #microgotas <vol_ml> <horas>',
+  '  Ej: "130 ml en 6 h microgotas" -> #microgotas 130 6',
+  '  Ej: "Se prescribe pasar 120 ml de solución salina en 4 horas con microgotero" -> #microgotas 120 4',
+].join('\n');
 
 function normalizeNumberToken(raw, unitHint = '') {
   const clean = String(raw || '').trim().toLowerCase().replace(',', '.');
@@ -57,14 +59,12 @@ function fastLocalTranslate(input) {
     }
   }
 
-  // Tipo C: mezcla dextrosa / dx
-  if (/\b(dx|dextrosa)\b/.test(lower) && /%/.test(lower)) {
+  // Tipo C: mezcla dextrosa / dx / "120 ml al 8%"
+  if (/\b(dx|dextrosa)\b/.test(lower) && /%/.test(lower) || /\d+(?:[.,]\d+)?\s*ml\s+al\s+\d+(?:[.,]\d+)?\s*%/.test(lower)) {
     const volMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*ml/);
     const pctMatch = lower.match(/(?:al\s*)?(\d+(?:[.,]\d+)?)\s*%/);
     if (volMatch && pctMatch) {
-      const minorMatch = lower.match(/(?:5\s*%?|5\s*y\s*10|5\/10)/) ? 5 : 5;
-      const majorMatch = lower.match(/10/) ? 10 : 10;
-      return `#mezcla ${volMatch[1].replace(',', '.')} ${pctMatch[1].replace(',', '.')} ${minorMatch} ${majorMatch}`;
+      return `#mezcla ${volMatch[1].replace(',', '.')} ${pctMatch[1].replace(',', '.')} 5 10`;
     }
   }
 
@@ -84,10 +84,10 @@ function fastLocalTranslate(input) {
     }
   }
 
-  // Tipo A: mg -> ml
+  // Tipo A: mg -> ml (corregido: separa dosis indicada de concentración y ml del frasco)
   if (/\bmg\b/.test(lower)) {
     const indMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*mg/i);
-    const ratioMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(?:\/|en)\s*(\d+(?:[.,]\d+)?)/i);
+    const ratioMatch = lower.match(/(?:frasco|ampolla|viene|en)\s*(\d+(?:[.,]\d+)?)\s*(?:\/|en)\s*(\d+(?:[.,]\d+)?)/i);
     if (indMatch && ratioMatch) {
       const ind = indMatch[1].replace(',', '.');
       const conc = ratioMatch[1].replace(',', '.');
@@ -130,8 +130,13 @@ async function translateToNursingCommand(text) {
     throw new Error('Falta GEMINI_API_KEY en el entorno.');
   }
 
-  const url = `[https://generativelanguage.googleapis.com/v1beta/models/$](https://generativelanguage.googleapis.com/v1beta/models/$){encodeURIComponent(GEMINI_MODEL)}:generateContent?key=${encodeURIComponent(GEMINI_API_KEY)}`;
-  const res = await fetch(url, {
+  const endpoint =
+    '[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)' +
+    encodeURIComponent(GEMINI_MODEL) +
+    ':generateContent?key=' +
+    encodeURIComponent(GEMINI_API_KEY);
+
+  const res = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
