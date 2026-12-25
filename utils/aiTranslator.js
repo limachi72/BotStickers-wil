@@ -24,7 +24,7 @@ const COMMAND_PROMPT = [
   'Si no puedes mapearlo con seguridad a un comando, responde exactamente: NONE',
   '',
   'Reglas:',
-  '- "mil" = 1000, "millon" / "millon" = 1000000.',
+  '- "mil" = 1000, "millon" / "millones" = 1000000.',
   '- Tipo A (mg -> ml): #dosis <indicada> <conc_frasco> <ml_frasco> mg <farmaco>',
   '- Tipo B (UI -> ml): #dosis <indicada_ui> <conc_frasco_ui> <ml_frasco> UI <farmaco>',
   '- Tipo C (mezcla dextrosa): #mezcla <vol_ml> <pct_deseado> <pct_menor> <pct_mayor>',
@@ -43,7 +43,7 @@ function normalizeNumberToken(raw, unitHint = '') {
   const num = Number(clean);
   if (!Number.isFinite(num)) return null;
   const u = String(unitHint || '').toLowerCase();
-  if (u === 'millon' || u === 'millon') return num * 1000000;
+  if (u === 'millon' || u === 'millones' || u === 'millón' || u === 'millones') return num * 1000000;
   if (u === 'mil') return num * 1000;
   return num;
 }
@@ -74,9 +74,9 @@ function fastLocalTranslate(input) {
   }
 
   // Tipo B: UI / mil / millon
-  if (/\b(ui|mil|mill[oó]n|peni|proca|benza)\b/.test(lower)) {
-    const indMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(mil|mill[oó]n)?\s*ui/i);
-    const ratioMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(mil|mill[oó]n)?\s*(?:\/|en)\s*(\d+(?:[.,]\d+)?)/i);
+  if (/\b(ui|mil|mill[oó]n|millones|peni|proca|benza)\b/.test(lower)) {
+    const indMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(mil|mill[oó]n(?:es)?)?\s*ui/i);
+    const ratioMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(mil|mill[oó]n(?:es)?)?\s*(?:\/|en)\s*(\d+(?:[.,]\d+)?)/i);
     if (indMatch && ratioMatch) {
       const ind = normalizeNumberToken(indMatch[1], indMatch[2]);
       const conc = normalizeNumberToken(ratioMatch[1], ratioMatch[2]);
