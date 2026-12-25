@@ -18,31 +18,33 @@ const ALLOWED_PREFIXES = [
   '#menu-enfermeria',
 ];
 
-const SYSTEM_PROMPT = [
-  'Eres un traductor estricto de consultas de enfermería a comandos del bot.',
-  'Devuelve ÚNICAMENTE UNA línea con el comando exacto, sin markdown, sin explicaciones y sin texto extra.',
-  'Si no puedes mapearlo con seguridad, responde exactamente: NONE',
+const COMMAND_PROMPT = [
+  'Eres un traductor estricto de consultas de enfermeria a comandos del bot.',
+  'Devuelve UNICAMENTE UNA linea con el comando exacto, sin markdown, sin explicaciones y sin texto extra.',
+  'Si no puedes mapearlo con seguridad a un comando, responde exactamente: NONE',
   '',
-  'Reglas de conversión:',
-  '- "mil" = 1000, "millón" / "millon" = 1000000.',
+  'Reglas:',
+  '- "mil" = 1000, "millon" / "millon" = 1000000.',
   '- Tipo A (mg -> ml): #dosis <indicada> <conc_frasco> <ml_frasco> mg <farmaco>',
-  '  Ej: "amoxi 180 mg, frasco 250/5" -> #dosis 180 250 5 mg amoxi',
   '- Tipo B (UI -> ml): #dosis <indicada_ui> <conc_frasco_ui> <ml_frasco> UI <farmaco>',
-  '  Ej: "peni proca 260 mil UI, frasco 400 mil en 5" -> #dosis 260000 400000 5 UI peni_proca',
-  '  Ej: "500 mil UI peni EV, frasco 1 millón/10 ml" -> #dosis 500000 1000000 10 UI peni_EV',
   '- Tipo C (mezcla dextrosa): #mezcla <vol_ml> <pct_deseado> <pct_menor> <pct_mayor>',
-  '  Ej: "dx 7% 130 ml con 5 y 10" -> #mezcla 130 7 5 10',
   '- Tipo D (microgotas): #microgotas <vol_ml> <horas>',
-  '  Ej: "130 ml en 6 h microgotas" -> #microgotas 130 6',
-  '  Ej: "Se prescribe pasar 120 ml de solución salina en 4 horas con microgotero" -> #microgotas 120 4',
+].join('\n');
+
+const ASSIST_PROMPT = [
+  'Eres un asistente de apoyo academico para enfermeria en WhatsApp.',
+  'Responde en espanol, breve, claro y directo (maximo 5 lineas).',
+  'Si faltan datos para un calculo (dosis, frasco, volumen, horas o porcentajes), indica exactamente que dato falta y da un ejemplo de comando (#dosis, #mezcla o #microgotas).',
+  'No inventes prescripciones ni diagnosticos.',
 ].join('\n');
 
 function normalizeNumberToken(raw, unitHint = '') {
   const clean = String(raw || '').trim().toLowerCase().replace(',', '.');
   const num = Number(clean);
   if (!Number.isFinite(num)) return null;
-  if (unitHint === 'millon' || unitHint === 'millón') return num * 1000000;
-  if (unitHint === 'mil') return num * 1000;
+  const u = String(unitHint || '').toLowerCase();
+  if (u === 'millon' || u === 'millon') return num * 1000000;
+  if (u === 'mil') return num * 1000;
   return num;
 }
 
@@ -60,7 +62,10 @@ function fastLocalTranslate(input) {
   }
 
   // Tipo C: mezcla dextrosa / dx / "120 ml al 8%"
-  if (/\b(dx|dextrosa)\b/.test(lower) && /%/.test(lower) || /\d+(?:[.,]\d+)?\s*ml\s+al\s+\d+(?:[.,]\d+)?\s*%/.test(lower)) {
+  if (
+    (/\b(dx|dextrosa)\b/.test(lower) && /%/.test(lower)) ||
+    /\d+(?:[.,]\d+)?\s*ml\s+al\s+\d+(?:[.,]\d+)?\s*%/.test(lower)
+  ) {
     const volMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*ml/);
     const pctMatch = lower.match(/(?:al\s*)?(\d+(?:[.,]\d+)?)\s*%/);
     if (volMatch && pctMatch) {
@@ -68,7 +73,7 @@ function fastLocalTranslate(input) {
     }
   }
 
-  // Tipo B: UI / mil / millón
+  // Tipo B: UI / mil / millon
   if (/\b(ui|mil|mill[oó]n|peni|proca|benza)\b/.test(lower)) {
     const indMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(mil|mill[oó]n)?\s*ui/i);
     const ratioMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*(mil|mill[oó]n)?\s*(?:\/|en)\s*(\d+(?:[.,]\d+)?)/i);
@@ -84,7 +89,7 @@ function fastLocalTranslate(input) {
     }
   }
 
-  // Tipo A: mg -> ml (corregido: separa dosis indicada de concentración y ml del frasco)
+  // Tipo A: mg -> ml
   if (/\bmg\b/.test(lower)) {
     const indMatch = lower.match(/(\d+(?:[.,]\d+)?)\s*mg/i);
     const ratioMatch = lower.match(/(?:frasco|ampolla|viene|en)\s*(\d+(?:[.,]\d+)?)\s*(?:\/|en)\s*(\d+(?:[.,]\d+)?)/i);
@@ -117,34 +122,28 @@ function sanitizeCommand(rawText) {
   return valid ? line : null;
 }
 
-async function translateToNursingCommand(text) {
-  const input = String(text || '').trim();
-  if (!input) return null;
+function buildGeminiEndpoint() {
+  const base = '[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)';
+  const model = encodeURIComponent(GEMINI_MODEL);
+  const key = encodeURIComponent(GEMINI_API_KEY);
+  return `${base}${model}:generateContent?key=${key}`;
+}
 
-  // 1) Intento local sin gastar cuota de Gemini
-  const localCmd = fastLocalTranslate(input);
-  if (localCmd) return localCmd;
-
-  // 2) Fallback a Gemini solo si no matcheó el parser rápido
+async function callGemini({ systemPrompt, userText, maxOutputTokens = 120, temperature = 0 }) {
   if (!GEMINI_API_KEY) {
     throw new Error('Falta GEMINI_API_KEY en el entorno.');
   }
 
-  const endpoint =
-    '[https://generativelanguage.googleapis.com/v1beta/models/](https://generativelanguage.googleapis.com/v1beta/models/)' +
-    encodeURIComponent(GEMINI_MODEL) +
-    ':generateContent?key=' +
-    encodeURIComponent(GEMINI_API_KEY);
-
+  const endpoint = buildGeminiEndpoint();
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] },
-      contents: [{ role: 'user', parts: [{ text: input }] }],
+      systemInstruction: { parts: [{ text: systemPrompt }] },
+      contents: [{ role: 'user', parts: [{ text: userText }] }],
       generationConfig: {
-        temperature: 0,
-        maxOutputTokens: 80,
+        temperature,
+        maxOutputTokens,
       },
     }),
   });
@@ -156,13 +155,46 @@ async function translateToNursingCommand(text) {
   }
 
   const parts = data?.candidates?.[0]?.content?.parts || [];
-  const rawOutput = parts.map((p) => p?.text || '').join(' ').trim();
-  const cmd = sanitizeCommand(rawOutput);
-
-  if (!cmd) {
-    throw new Error(`Salida no válida de Gemini (${GEMINI_MODEL}): "${rawOutput.slice(0, 120)}"`);
-  }
-  return cmd;
+  return parts.map((p) => p?.text || '').join(' ').trim();
 }
 
-module.exports = { translateToNursingCommand };
+async function translateToNursingCommand(text) {
+  const input = String(text || '').trim();
+  if (!input) return null;
+
+  const localCmd = fastLocalTranslate(input);
+  if (localCmd) return localCmd;
+
+  const rawOutput = await callGemini({
+    systemPrompt: COMMAND_PROMPT,
+    userText: input,
+    maxOutputTokens: 80,
+    temperature: 0,
+  });
+
+  return sanitizeCommand(rawOutput);
+}
+
+async function replyWithNursingAi(text) {
+  const input = String(text || '').trim();
+  if (!input) return null;
+
+  const cmd = await translateToNursingCommand(input).catch(() => null);
+  if (cmd) {
+    return { kind: 'command', command: cmd };
+  }
+
+  const note = await callGemini({
+    systemPrompt: ASSIST_PROMPT,
+    userText: input,
+    maxOutputTokens: 220,
+    temperature: 0.2,
+  });
+
+  return { kind: 'note', text: note || 'Faltan datos para calcular. Ej: #mezcla 120 8 5 10' };
+}
+
+module.exports = {
+  translateToNursingCommand,
+  replyWithNursingAi,
+};
