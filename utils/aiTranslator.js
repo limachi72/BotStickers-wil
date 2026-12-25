@@ -106,6 +106,12 @@ async function translateToCommand(text = '') {
   return { command: 'none' };
 }
 
+async function translateToNursingCommand(text = '') {
+  const result = await translateToCommand(text);
+  if (!result || result.command === 'none') return '';
+  return result.args ? `${result.command} ${result.args}` : result.command;
+}
+
 async function assistNursingQuery(text = '') {
   if (!GEMINI_API_KEY) {
     return 'Configura GEMINI_API_KEY en Render para habilitar respuestas de apoyo.';
@@ -127,6 +133,6 @@ async function assistNursingQuery(text = '') {
 module.exports = {
   parseLocalCommand,
   translateToCommand,
-  translateToNursingCommand: translateToCommand,
+  translateToNursingCommand,
   assistNursingQuery,
 };
