@@ -44,8 +44,11 @@ for (const name of [
 }
 
 const NURSING_COMMANDS = new Set([
-  '#enfermeria', '#dosis', '#mezcla', '#aligacion',
-  '#microgotas', '#ugtt', '#goteo', '#signos', '#sv', '#imc', '#glasgow',
+  '#enfermeria', '#menu-enfermeria', '#menuenf',
+  '#dosis', '#dosis-help',
+  '#mezcla', '#aligacion', '#mezcla-help',
+  '#microgotas', '#ugtt', '#microgotas-help',
+  '#goteo', '#signos', '#sv', '#imc', '#glasgow',
 ]);
 const MODE_CONTROL_COMMANDS = new Set([
   '#modo-enfermeria', '#turno-enf', '#modo-normal',
