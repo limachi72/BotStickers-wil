@@ -29,6 +29,7 @@ const { logUploadErrors, uploadAgent } = require('./utils/mediaUpload');
 const { useKeyWriteBehind, discardPendingKeys, installExitFlush } = require('./utils/keyWriteBehind');
 const { installFluentFfmpegQueue, runWithPriority } = require('./utils/ffmpegQueue');
 const { useSupabaseAuthState } = require('./utils/supabaseAuthState');
+const { translateToNursingCommand } = require('./utils/aiTranslator');
 installFluentFfmpegQueue();
 
 const execFileAsync = promisify(execFile);
@@ -60,6 +61,7 @@ const QR_FILE = path.join(__dirname, 'qr.txt');
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SECRET_KEY = process.env.SUPABASE_SECRET_KEY;
 const OWNER_MSG_CODE = String(process.env.OWNER_MSG_CODE || '7238').trim();
+const AI_UNLOCK_CODE = String(process.env.AI_UNLOCK_CODE || OWNER_MSG_CODE || '7238').trim();
 const STICKER_GROUP_JID = String(process.env.STICKER_GROUP_JID || '120363432006592303@g.us').trim();
 const GROUP_STICKER_WAIT_MS = Number(process.env.GROUP_STICKER_WAIT_MS || 15000);
 const COMMAND_REACTION_DELAY_MS = 1000;
@@ -67,6 +69,7 @@ const MAX_STICKER_CLIP_SECONDS = 10;
 const FFMPEG_CLIP_TIMEOUT_MS = Number(process.env.FFMPEG_CLIP_TIMEOUT_MS || 90000);
 const USER_COOLDOWN_MS = Math.max(0, Number(process.env.USER_COOLDOWN_MS || 7000));
 const OWNER_DENY_NOTICE_COOLDOWN_MS = Math.max(5000, Number(process.env.OWNER_DENY_NOTICE_COOLDOWN_MS || 30000));
+const AI_TRANSLATE_COOLDOWN_MS = Math.max(1500, Number(process.env.AI_TRANSLATE_COOLDOWN_MS || 5000));
 const ALERT_COOLDOWN_MS = 5 * 60 * 1000;
 let pairingNumber = (process.env.PAIRING_NUMBER || '').replace(/\D/g, '');
 let pairingAsked = !!pairingNumber;
@@ -80,7 +83,9 @@ let activeSupaAuth = null;
 const pendingGroupStickerWaiters = [];
 const pausedGroups = new Set();
 const chatModes = new Map();
+const aiUnlockedChats = new Set();
 const userLastActionAt = new Map();
+const aiTranslateLastAt = new Map();
 const ownerDenyNoticeAt = new Map();
 let lastOwnerAlertAt = 0;
 
@@ -132,48 +137,80 @@ function getChatMode(jid) {
   return jid && chatModes.get(jid) === 'enfermeria' ? 'enfermeria' : 'normal';
 }
 
+function isAiUnlockedForChat(jid) {
+  return !!(jid && aiUnlockedChats.has(jid));
+}
+
+async function upsertBotState(jid, overrides = {}) {
+  if (!jid || !hasSupabaseRestConfig()) return;
+  const baseUrl = String(SUPABASE_URL || '').trim().replace(/\/+$/, '');
+  const payload = {
+    jid,
+    is_group: jid.endsWith('@g.us'),
+    paused: isGroupPaused(jid),
+    mode: getChatMode(jid),
+    ai_unlocked: isAiUnlockedForChat(jid),
+    ...overrides,
+  };
+  try {
+    const res = await fetch(`${baseUrl}/rest/v1/bot_state?on_conflict=jid`, {
+      method: 'POST',
+      headers: supabaseHeaders(),
+      body: JSON.stringify([payload]),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  } catch (err) {
+    logger.warn(`[supabase] No se pudo guardar bot_state de ${jid}: ${err?.message || err}`);
+    notifyOwnerAlert(`Error guardando bot_state en Supabase (${jid}): ${err?.message || err}`);
+  }
+}
+
+async function setAiUnlockedForChat(jid, unlocked, updatedBy = null) {
+  if (!jid) return;
+  if (unlocked) aiUnlockedChats.add(jid);
+  else aiUnlockedChats.delete(jid);
+
+  await upsertBotState(jid, {
+    ai_unlocked: !!unlocked,
+    updated_by: updatedBy || null,
+  });
+}
+
 async function setChatMode(jid, mode, updatedBy = null) {
   if (!jid) return;
   const normalized = mode === 'enfermeria' ? 'enfermeria' : 'normal';
   if (normalized === 'enfermeria') chatModes.set(jid, 'enfermeria');
   else chatModes.delete(jid);
 
-  if (!hasSupabaseRestConfig()) return;
-  const baseUrl = String(SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  try {
-    const res = await fetch(`${baseUrl}/rest/v1/bot_state?on_conflict=jid`, {
-      method: 'POST',
-      headers: supabaseHeaders(),
-      body: JSON.stringify([{
-        jid,
-        is_group: jid.endsWith('@g.us'),
-        paused: isGroupPaused(jid),
-        mode: normalized,
-        updated_by: updatedBy || null,
-      }]),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  } catch (err) {
-    logger.warn(`[supabase] No se pudo guardar modo de ${jid}: ${err?.message || err}`);
-    notifyOwnerAlert(`Error guardando modo en Supabase (${jid}): ${err?.message || err}`);
-  }
+  const nextAiUnlocked = normalized === 'enfermeria' ? isAiUnlockedForChat(jid) : false;
+  if (!nextAiUnlocked) aiUnlockedChats.delete(jid);
+
+  await upsertBotState(jid, {
+    mode: normalized,
+    ai_unlocked: nextAiUnlocked,
+    updated_by: updatedBy || null,
+  });
 }
 
 async function loadPausedGroupsFromSupabase() {
   if (!hasSupabaseRestConfig()) return;
   const baseUrl = String(SUPABASE_URL || '').trim().replace(/\/+$/, '');
   try {
-    const res = await fetch(`${baseUrl}/rest/v1/bot_state?select=jid,paused,mode`, {
+    const res = await fetch(`${baseUrl}/rest/v1/bot_state?select=jid,paused,mode,ai_unlocked`, {
       headers: supabaseHeaders(),
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const rows = await res.json();
     pausedGroups.clear();
     chatModes.clear();
+    aiUnlockedChats.clear();
     for (const row of rows || []) {
       if (!row?.jid) continue;
       if (row.paused) pausedGroups.add(row.jid);
-      if (row.mode === 'enfermeria') chatModes.set(row.jid, 'enfermeria');
+      if (row.mode === 'enfermeria') {
+        chatModes.set(row.jid, 'enfermeria');
+        if (row.ai_unlocked) aiUnlockedChats.add(row.jid);
+      }
     }
   } catch (err) {
     logger.warn(`[supabase] No se pudo cargar bot_state: ${err?.message || err}`);
@@ -190,25 +227,10 @@ async function setGroupPaused(jid, paused, updatedBy = null) {
   if (paused) pausedGroups.add(jid);
   else pausedGroups.delete(jid);
 
-  if (!hasSupabaseRestConfig()) return;
-  const baseUrl = String(SUPABASE_URL || '').trim().replace(/\/+$/, '');
-  try {
-    const res = await fetch(`${baseUrl}/rest/v1/bot_state?on_conflict=jid`, {
-      method: 'POST',
-      headers: supabaseHeaders(),
-      body: JSON.stringify([{
-        jid,
-        is_group: jid.endsWith('@g.us'),
-        paused: !!paused,
-        mode: getChatMode(jid),
-        updated_by: updatedBy || null,
-      }]),
-    });
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  } catch (err) {
-    logger.warn(`[supabase] No se pudo guardar pausa de ${jid}: ${err?.message || err}`);
-    notifyOwnerAlert(`Error guardando pausa en Supabase (${jid}): ${err?.message || err}`);
-  }
+  await upsertBotState(jid, {
+    paused: !!paused,
+    updated_by: updatedBy || null,
+  });
 }
 
 function toWhatsappJid(rawTarget) {
@@ -727,15 +749,51 @@ async function handleMessage(message, session) {
   const chatId = message.key.remoteJid;
   if (!chatId || chatId === 'status@broadcast' || chatId.endsWith('@newsletter')) return;
 
-  const body = getMessageContent(message);
-  if (!body) return;
-  const cmd = body.split(/\s+/, 1)[0].toLowerCase();
-  const plugin = commands.get(cmd);
-  if (!plugin || !firstTime(message, session.handledIds)) return;
+  const rawBody = getMessageContent(message);
+  if (!rawBody) return;
+  if (!firstTime(message, session.handledIds)) return;
 
   const isGroup = chatId.endsWith('@g.us');
   const senderId = (message.key.participant || chatId).replace(/:\d+@/, '@');
   const owner = fromMe || isOwnerMessage(message.key, senderId);
+  const mode = getChatMode(chatId);
+
+  let body = rawBody.trim();
+  let cmd = body.split(/\s+/, 1)[0].toLowerCase();
+  let plugin = commands.get(cmd);
+
+  // Cualquiera puede activar la IA en modo enfermería con la clave 7238 (persistido en Supabase)
+  if (mode === 'enfermeria' && body === AI_UNLOCK_CODE) {
+    await setAiUnlockedForChat(chatId, true, senderId);
+    await session.sock.sendMessage(
+      chatId,
+      { text: '*[bot]* IA de enfermería activada para este chat. Ya puedes escribir consultas en lenguaje natural.' },
+      { quoted: message }
+    );
+    return;
+  }
+
+  // Traducción IA SOLO en modo enfermería, SOLO si está desbloqueada con 7238 y sin '#'
+  if (!plugin && mode === 'enfermeria' && isAiUnlockedForChat(chatId) && !body.startsWith('#')) {
+    const rateKeyAi = limitId(message.key, senderId);
+    const prevAi = aiTranslateLastAt.get(rateKeyAi) || 0;
+    if (owner || Date.now() - prevAi >= AI_TRANSLATE_COOLDOWN_MS) {
+      aiTranslateLastAt.set(rateKeyAi, Date.now());
+      try {
+        const translated = await translateToNursingCommand(body);
+        if (translated) {
+          body = translated;
+          cmd = body.split(/\s+/, 1)[0].toLowerCase();
+          plugin = commands.get(cmd);
+        }
+      } catch (err) {
+        logger.warn(`[aiTranslator] Error: ${err?.message || err}`);
+      }
+    }
+  }
+
+  if (!plugin) return;
+
   const commandLog = describeCommand(message, body, isGroup, session.sock);
 
   const reply = async (txt) => {
@@ -747,7 +805,7 @@ async function handleMessage(message, session) {
   };
 
   if (
-    getChatMode(chatId) === 'enfermeria' &&
+    mode === 'enfermeria' &&
     !NURSING_COMMANDS.has(cmd) &&
     !MODE_CONTROL_COMMANDS.has(cmd)
   ) {
@@ -808,7 +866,7 @@ async function handleMessage(message, session) {
   await waitMs(COMMAND_REACTION_DELAY_MS);
   if (session !== activeSession) return;
 
-  const pauseCtx = { isGroupPaused, setGroupPaused, getActiveSession, getChatMode, setChatMode };
+  const pauseCtx = { isGroupPaused, setGroupPaused, getActiveSession, getChatMode, setChatMode, isAiUnlockedForChat, setAiUnlockedForChat };
 
   try {
     const run = () => withConnectedSocket(session, sock => plugin.handler(message, sock, reply, isGroup, body, owner, pauseCtx));
