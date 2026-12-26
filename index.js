@@ -797,6 +797,9 @@ async function handleMessage(message, session) {
             if (!plugin && owner) {
               await reply(`IA tradujo a "${body}", pero no existe ese comando.`);
             }
+          } else if (result?.kind === 'ask') {
+            await reply(result.text || 'Indica el volumen (mL), el tiempo (horas) o la dosis que necesitas calcular.');
+            return;
           } else if (result?.kind === 'note') {
             await reply(result.text);
             return;
@@ -809,6 +812,10 @@ async function handleMessage(message, session) {
           if (!translated) {
             logger.warn('[aiTranslator] Respuesta vacía o no traducida.');
             if (owner) await reply('IA: no devolvió un comando válido (revisa el modelo, el prompt o GEMINI_API_KEY).');
+          } else if (/^ask:/i.test(translated)) {
+            const question = translated.replace(/^ask:\s*/i, '').trim();
+            await reply(question || 'Indica el volumen (mL), el tiempo (horas) o la dosis que necesitas calcular.');
+            return;
           } else {
             body = translated;
             cmd = body.split(/\s+/, 1)[0].toLowerCase();
