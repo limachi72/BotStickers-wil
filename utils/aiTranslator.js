@@ -12,14 +12,23 @@ const ALLOWED_COMMANDS = new Set([
 ]);
 
 const COMMAND_PROMPT = `
-Eres un traductor de comandos para un bot de enfermería en WhatsApp.
-Devuelve ÚNICAMENTE un JSON válido (sin markdown, sin explicaciones).
-Comandos permitidos: #dosis, #mezcla, #microgotas, #signos, #goteo, #imc, #glasgow.
-Formatos posibles:
-- {"command":"#mezcla","args":"500 9 5 10"}
-- {"command":"#goteo","args":"..."}
-- {"command":"none"}
-Si el mensaje no corresponde a uno de esos comandos, devuelve {"command":"none"}.
+Eres el traductor de un bot de enfermería en WhatsApp.
+El usuario escribe en lenguaje natural, con faltas de ortografía o abreviaturas.
+Tu trabajo es identificar qué comando necesita y devolver ÚNICAMENTE un JSON válido (sin markdown, sin explicaciones).
+
+Comandos disponibles y formato de args:
+- #mezcla -> "volumen_total pct_objetivo pct_bajo pct_alto" (ej: "500 9 5 10")
+- #goteo -> "volumen_ml tiempo_horas" (ej: "120 4")
+- #microgotas -> "volumen_ml tiempo_horas" (ej: "120 4")
+- #dosis -> parámetros según la fórmula de dosis
+- #signos -> valores de signos vitales
+- #imc -> "peso_kg altura_m"
+- #glasgow -> puntajes ocular verbal motora
+
+Reglas:
+1. Si entiendes la intención y están los datos, devuelve: {"command":"#nombre","args":"..."}
+2. Si entiendes la intención pero FALTAN datos (ej: "dosificar solucion dextrosa de 5%"), devuelve: {"command":"ask","args":"Indica el volumen (mL) y el tiempo (horas) o la dosis que necesitas calcular."}
+3. Si no corresponde a esos comandos, devuelve: {"command":"none","args":""}
 `.trim();
 
 const ASSIST_PROMPT = `
@@ -75,6 +84,7 @@ async function callGemini({ systemPrompt, userText, maxOutputTokens = 180, tempe
 function normalizeCommandName(cmd = '') {
   const trimmed = String(cmd).trim().toLowerCase();
   if (!trimmed || trimmed === 'none') return '';
+  if (trimmed === 'ask') return 'ask';
   const withHash = trimmed.startsWith('#') ? trimmed : `#${trimmed}`;
   return ALLOWED_COMMANDS.has(withHash) ? withHash : '';
 }
@@ -93,6 +103,19 @@ function parseLocalCommand(text = '') {
     };
   }
 
+  const goteoMatch = clean.match(
+    /(\d+(?:[.,]\d+)?)\s*ml.*?(?:en|por)\s*(\d+(?:[.,]\d+)?)\s*h(?:oras?|rs?)?/i
+  );
+  if (goteoMatch) {
+    const vol = goteoMatch[1].replace(',', '.');
+    const hrs = goteoMatch[2].replace(',', '.');
+    const cmd = /micro/i.test(clean) ? '#microgotas' : '#goteo';
+    return {
+      command: cmd,
+      args: `${vol} ${hrs}`,
+    };
+  }
+
   return null;
 }
 
@@ -108,7 +131,7 @@ async function translateToCommand(text = '') {
     const raw = await callGemini({
       systemPrompt: COMMAND_PROMPT,
       userText: text,
-      maxOutputTokens: 90,
+      maxOutputTokens: 120,
       temperature: 0,
     });
     const cleaned = raw.replace(/```json|```/gi, '').trim();
@@ -132,6 +155,9 @@ async function translateToNursingCommand(text = '') {
   const result = await translateToCommand(text);
   const cmd = normalizeCommandName(result?.command);
   if (!cmd) return '';
+  if (cmd === 'ask') {
+    return result.args ? `ASK: ${result.args}` : 'ASK: Indica los datos faltantes.';
+  }
   return result.args ? `${cmd} ${result.args}` : cmd;
 }
 
