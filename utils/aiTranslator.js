@@ -1,5 +1,7 @@
+'use strict';
+
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
+const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
 
 const ALLOWED_COMMANDS = new Set([
   '#dosis',
@@ -38,7 +40,7 @@ No inventes dosis ni protocolos clínicos específicos; si falta contexto, pide 
 
 function buildGeminiEndpoint() {
   const base = 'https://generativelanguage.googleapis.com/v1beta/models/';
-  const model = encodeURIComponent(GEMINI_MODEL || 'gemini-2.5-flash');
+  const model = encodeURIComponent(GEMINI_MODEL || 'gemini-3.5-flash-lite');
   const key = encodeURIComponent(GEMINI_API_KEY);
   return `${base}${model}:generateContent?key=${key}`;
 }
